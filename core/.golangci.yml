@@ -1,0 +1,39 @@
+# Линтер службы Windows (docs/08-windows-architecture.md): workflow windows.yml запускает его под GOOS=windows только для
+# ./winsvc/... и ./cmd/... — ядро Android он не проверяет (там свои проверки android.yml).
+#
+#   - forbidigo — в службе нет запуска процессов: os/exec, os.StartProcess, CreateProcess*, ShellExecute*, WinExec
+#     (правило LOLBAS, VPN-system docs/16, «3. Windows»). Единственное будущее исключение — свой подписанный updater (W4):
+#     оно добавляется сюда явно, с причиной;
+#   - errcheck и nolintlint — правило «ошибки не теряются» (правила проекта, «Ошибки»): не проверенная ошибка — только
+#     //nolint:errcheck // причина.
+version: "2"
+linters:
+  default: none
+  enable:
+    - errcheck
+    - forbidigo
+    - nolintlint
+  settings:
+    errcheck:
+      check-blank: true
+      check-type-assertions: true
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: ^exec\.
+          pkg: ^os/exec$
+          msg: "the service does not start processes (docs/08-windows-architecture.md, LOLBAS rule)"
+        - pattern: ^os\.StartProcess$
+          msg: "the service does not start processes (docs/08-windows-architecture.md, LOLBAS rule)"
+        - pattern: ^(windows|syscall)\.(CreateProcess|CreateProcessAsUser|ShellExecute|ShellExecuteEx|WinExec)$
+          msg: "the service does not start processes (docs/08-windows-architecture.md, LOLBAS rule)"
+        - pattern: ^syscall\.(StartProcess|ForkExec)$
+          msg: "the service does not start processes (docs/08-windows-architecture.md, LOLBAS rule)"
+  exclusions:
+    rules:
+      # Тесты: не проверенная ошибка в тесте видна падением самого теста, а не тихим сбоем службы.
+      - path: _test\.go
+        linters: [errcheck]

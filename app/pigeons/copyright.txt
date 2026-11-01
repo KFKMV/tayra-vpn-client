@@ -1,0 +1,1 @@
+Tayra VPN — GPL-3.0 (LICENSE). Сгенерировано Pigeon из pigeons/vpn_api.dart — не править вручную.

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Палитра Tayra (VPN-system web/packages/tokens/tokens.css): мех, янтарь, крем. -->
+<resources>
+    <color name="tayra_fur">#231B16</color>
+    <color name="tayra_amber">#F2B544</color>
+    <color name="tayra_cream">#F6F1E8</color>
+    <color name="tayra_night">#17120F</color>
+</resources>

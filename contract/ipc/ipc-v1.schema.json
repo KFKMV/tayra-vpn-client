@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tayravpn.com/contract/ipc/ipc-v1.schema.json",
+  "title": "Tayra Windows IPC, protocol 1",
+  "description": "Messages between Tayra.exe and the TayraVpn service over \\\\.\\pipe\\TayraVpn\\cmd and \\\\.\\pipe\\TayraVpn\\events. Frame: uint32 little-endian body length (1..16777216), then the UTF-8 JSON body. See README.md.",
+  "x-protocol": 1,
+  "x-max-frame": 16777216,
+  "x-pipes": {
+    "cmd": "\\\\.\\pipe\\TayraVpn\\cmd",
+    "events": "\\\\.\\pipe\\TayraVpn\\events"
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/request" },
+    { "$ref": "#/$defs/response" },
+    { "$ref": "#/$defs/event" }
+  ],
+  "$defs": {
+    "method": {
+      "enum": ["hello", "status"]
+    },
+    "eventName": {
+      "enum": ["status"]
+    },
+    "errorCode": {
+      "description": "Codes of the channel. Core codes (core/coreerr, docs/05-errors.md) come in the same field.",
+      "enum": [
+        "ipc_version_mismatch",
+        "ipc_client_rejected",
+        "ipc_hello_required",
+        "ipc_method_unknown",
+        "ipc_frame_invalid",
+        "ipc_frame_too_large",
+        "internal_error"
+      ]
+    },
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "method"],
+      "properties": {
+        "id": { "type": "integer", "minimum": 0 },
+        "method": { "type": "string" },
+        "params": { "type": ["object", "null"] }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "method": { "const": "hello" } } },
+          "then": { "properties": { "params": { "$ref": "#/$defs/helloParams" } }, "required": ["params"] }
+        }
+      ]
+    },
+    "response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "integer", "minimum": 0 },
+        "result": {},
+        "error": { "$ref": "#/$defs/error" }
+      },
+      "oneOf": [
+        { "required": ["result"] },
+        { "required": ["error"] }
+      ]
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" }
+      }
+    },
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event", "data"],
+      "properties": {
+        "event": { "$ref": "#/$defs/eventName" },
+        "data": {}
+      }
+    },
+    "helloParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol", "build"],
+      "properties": {
+        "protocol": { "type": "integer" },
+        "build": { "type": "string" }
+      }
+    },
+    "helloResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol", "build", "core", "signed"],
+      "properties": {
+        "protocol": { "type": "integer" },
+        "build": { "type": "string" },
+        "core": { "type": "string" },
+        "signed": { "type": "boolean" }
+      }
+    },
+    "status": {
+      "description": "Result of status and data of the status event. No server addresses, keys or configs.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "core", "build", "protocol", "engines"],
+      "properties": {
+        "state": { "enum": ["disconnected"] },
+        "core": { "type": "string" },
+        "build": { "type": "string" },
+        "protocol": { "type": "integer" },
+        "engines": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/engine" }
+        }
+      }
+    },
+    "engine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "engines", "profiles", "module", "version", "license", "built"],
+      "properties": {
+        "name": { "type": "string" },
+        "engines": { "type": "array", "items": { "type": "string" } },
+        "profiles": { "type": "array", "items": { "type": "string" } },
+        "module": { "type": "string" },
+        "version": { "type": "string" },
+        "license": { "type": "string" },
+        "built": { "type": "boolean" },
+        "takes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["engine", "profile", "networks", "reason"],
+            "properties": {
+              "engine": { "type": "string" },
+              "profile": { "type": "string" },
+              "networks": { "type": "array", "items": { "type": "string" } },
+              "reason": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

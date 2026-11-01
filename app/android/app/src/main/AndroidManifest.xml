@@ -1,0 +1,217 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Сеть телефона под туннелем (ConnectivityManager): её интерфейс и DNS для адресов нод мимо VPN (Ф0-3). -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!--
+      Android 10–11: лучшая сеть без VPN под туннелем отслеживается через ConnectivityManager.requestNetwork, ему нужно
+      это обычное разрешение (выдаётся при установке). Android 12+ — registerBestMatchingNetworkCallback, без него.
+    -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <!--
+      Служба :vpn — служба переднего плана, пока подключено (Ф1-1): туннель живёт без интерфейса. Тип — systemExempted:
+      Android 14+ разрешает его VPN-приложениям (выбраны в «Настройки → Сеть → VPN»). Уведомления (Android 13+) —
+      о переключениях «Авто» с причиной и «Вернуть»; без разрешения переход виден в приложении.
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!--
+      Обновление приложения по подписанному списку версий (docs/07-configuration.md, «Обновления»): установка APK через
+      сессию PackageInstaller. Пока пользователь не разрешил «Установка неизвестных приложений» для Tayra, приложение
+      объясняет это и открывает системный экран (ACTION_MANAGE_UNKNOWN_APP_SOURCES).
+    -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!--
+      Android 12+: без него setRequireUserAction(USER_ACTION_NOT_REQUIRED) не действует. Даже с ним Android обходится без
+      окна подтверждения, только если установщик — само приложение (оно обновляет себя или записано установщиком);
+      иначе окно будет (docs/07, «Обновления»).
+    -->
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
+    <!--
+      Сон телефона (docs/07-configuration.md, «Doze и батарея»): WAKE_LOCK — только на одну проверку по будильнику
+      «Проверять подключение во сне» (с пределом 30 с), постоянного нет. REQUEST_IGNORE_BATTERY_OPTIMIZATIONS — системное
+      окно «Разрешить работу в фоне?» на экране «Работа в фоне», только после объяснения и по кнопке пользователя.
+    -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!--
+      После перезагрузки (vpn/BlockStart.kt, BootReceiver): «Подключаться при включении телефона» (vpn/AutoStart.kt) и
+      блокировка приложений — только если они включены.
+    -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!--
+      Резервного копирования нет (docs/03-storage-and-secrets.md): токены, кэш ленты и ключи не уходят ни в облачную
+      копию Google, ни при переносе на новое устройство. allowBackup="false" — до Android 11,
+      dataExtractionRules — Android 12+ (там allowBackup не отключает перенос между устройствами),
+      fullBackupContent — на случай, если allowBackup когда-нибудь включат.
+    -->
+    <application
+        android:name="${applicationName}"
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:usesCleartextTraffic="false"
+        tools:targetApi="31">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:taskAffinity=""
+            android:theme="@style/LaunchTheme"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:hardwareAccelerated="true"
+            android:windowSoftInputMode="adjustResize">
+            <meta-data
+              android:name="io.flutter.embedding.android.NormalTheme"
+              android:resource="@style/NormalTheme"
+              />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+            <!--
+              App Links кабинета (VPN-system docs/18, «Кабинет в браузере»): возврат из Telegram после входа
+              (/app-return/telegram) и после оплаты (/app-return/payment). Проверка — /.well-known/assetlinks.json
+              кабинета (ANDROID_APP_CERT_SHA256 на панели); не проверено — ссылку открывает кабинет с кнопкой «Открыть
+              приложение Tayra». Хост — кабинет основной сборки (TAYRA_API_URL по умолчанию, docs/07-configuration.md);
+              что за путь и с того ли он адреса, решает интерфейс (AppReturn.parse). Резервных хостов API здесь нет: их
+              домены в репозиторий не пишутся, кабинет и мост Telegram — только на основном (docs/07, «Резервные адреса»).
+            -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="https" android:host="app.tayravpn.net" android:pathPrefix="/app-return/"/>
+            </intent-filter>
+        </activity>
+
+        <!--
+          VPN-служба в своём процессе :vpn (docs/01-architecture.md): падение интерфейса не рвёт туннель.
+          Не экспортируется: систему пускает BIND_VPN_SERVICE, управление — только из самого приложения.
+          Постоянный VPN (always-on) поддерживается (Ф1-1): служба сама хранит источник ленты и последнюю ленту и
+          подключается по ним без интерфейса — и после перезагрузки (docs/03-storage-and-secrets.md).
+        -->
+        <service
+            android:name=".vpn.TayraVpnService"
+            android:process=":vpn"
+            android:exported="false"
+            android:foregroundServiceType="systemExempted"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON"
+                android:value="true" />
+        </service>
+
+        <!--
+          Плитка быстрых настроек «Tayra VPN» (vpn/VpnTileService.kt): одно нажатие подключает или отключает VPN.
+          В процессе :vpn — рядом со службой (состояние и команды без IPC). Экспортируется: её привязывает шторка Android,
+          а BIND_QUICK_SETTINGS_TILE есть только у системы.
+        -->
+        <service
+            android:name=".vpn.VpnTileService"
+            android:process=":vpn"
+            android:exported="true"
+            android:label="@string/tile_label"
+            android:icon="@drawable/ic_notification"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
+
+        <!-- Будильник «Проверять подключение во сне» (vpn/WakeCheckReceiver.kt): шлёт только AlarmManager. -->
+        <receiver
+            android:name=".vpn.WakeCheckReceiver"
+            android:process=":vpn"
+            android:exported="false" />
+
+        <!-- Android снял информационное уведомление сам — срок вышел или смахнули (vpn/Notices.kt): строка в журнале
+             службы. Шлёт только система по нашему deleteIntent. -->
+        <receiver
+            android:name=".vpn.NoticeGoneReceiver"
+            android:process=":vpn"
+            android:exported="false" />
+
+        <!-- Итог сессии PackageInstaller (UpdateHost.installApk): шлёт только система по нашему PendingIntent. -->
+        <receiver
+            android:name=".platform.InstallResultReceiver"
+            android:exported="false" />
+
+        <!--
+          Приложение обновлено (ACTION_MY_PACKAGE_REPLACED, vpn/AfterUpdate.kt): уведомление «Tayra VPN обновлён до X —
+          открыть» и, если перед установкой VPN был включён, подключение снова. В процессе :vpn — там служба и её журнал.
+          exported=false: этот broadcast шлёт система (ей не нужен exported), другие приложения его послать не могут.
+          Activity из фона не открывается: с Android 10 это запрещено (docs/07, «После установки обновления»).
+        -->
+        <receiver
+            android:name=".vpn.PackageReplacedReceiver"
+            android:process=":vpn"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <!--
+          Телефон загрузился (vpn/BlockStart.kt): если включено «Подключаться при включении телефона» (vpn/AutoStart.kt),
+          служба подключает VPN (ACTION_CONNECT_ON_BOOT); если включены «Без интернета» или kill switch для приложений —
+          поднимает блокирующий VPN (при подключении — раньше него). VPN другого приложения не трогается. exported=true: BOOT_COMPLETED шлёт система; посторонний broadcast с этим действием
+          отбрасывается (защищённое действие, его может послать только система).
+        -->
+        <receiver
+            android:name=".vpn.BootReceiver"
+            android:process=":vpn"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Don't delete the meta-data below.
+             This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
+        <meta-data
+            android:name="flutterEmbedding"
+            android:value="2" />
+    </application>
+    <!-- Required to query activities that can process text, see:
+         https://developer.android.com/training/package-visibility and
+         https://developer.android.com/reference/android/content/Intent#ACTION_PROCESS_TEXT.
+
+         In particular, this is used by the Flutter engine in io.flutter.plugin.text.ProcessTextPlugin. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.PROCESS_TEXT"/>
+            <data android:mimeType="text/plain"/>
+        </intent>
+        <!-- Кабинет, оплата и t.me открываются в браузере (Custom Tabs, url_launcher): Android 11+ требует объявить. -->
+        <intent>
+            <action android:name="android.intent.action.VIEW"/>
+            <data android:scheme="https"/>
+        </intent>
+        <intent>
+            <action android:name="android.support.customtabs.action.CustomTabsService"/>
+        </intent>
+        <!--
+          Настройка «Список приложений» (PlatformHost.installedApps) и VPN-служба (addAllowedApplication и
+          addDisallowedApplication видят только видимые пакеты): с Android 11 приложение видит только объявленное здесь.
+          Приложения со значком в списке приложений телефона (MAIN/LAUNCHER) — то, что выбирают для VPN.
+          QUERY_ALL_PACKAGES не используем: Google Play разрешает его только приложениям, которым без него не обойтись
+          (docs/07-configuration.md, «Список приложений»).
+        -->
+        <intent>
+            <action android:name="android.intent.action.MAIN"/>
+            <category android:name="android.intent.category.LAUNCHER"/>
+        </intent>
+    </queries>
+</manifest>

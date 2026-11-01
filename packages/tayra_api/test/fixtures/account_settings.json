@@ -1,0 +1,15 @@
+{
+  "lang": "en",
+  "specs": [
+    {"key": "notify.via_email", "kind": "bool", "default": true, "title": "Email notifications", "description": "Reminders and receipts by email. Default: on.", "where": "Email"},
+    {"key": "notify.via_telegram", "kind": "bool", "default": true, "excludes": [], "title": "Telegram notifications", "description": "Reminders in the bot. Default: on.", "where": "Telegram bot"},
+    {"key": "sign_in.email_code", "kind": "bool", "default": true, "title": "Sign in with an email code", "description": "Default: on.", "where": "Website, app"}
+  ],
+  "settings": {"notify.via_email": true, "notify.via_telegram": true, "sign_in.email_code": true},
+  "effective": {
+    "notify.via_email": {"active": true, "reason": null},
+    "notify.via_telegram": {"active": false, "reason": "telegram_not_linked"},
+    "sign_in.email_code": {"active": true, "reason": null}
+  },
+  "reason_titles": {"off": "Off", "telegram_not_linked": "Telegram is not linked"}
+}

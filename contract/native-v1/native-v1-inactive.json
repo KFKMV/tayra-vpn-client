@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "active": false,
+  "vpn_blocked": false,
+  "over_device_limit": false,
+  "expires_at": "2026-10-10T13:00:00Z",
+  "update_minutes": 1,
+  "node_selection": "available",
+  "pinned": false,
+  "pin_unavailable": false,
+  "settings": {
+    "lan_bypass": true,
+    "protocol": "trojan",
+    "routing": {
+      "mode": "all",
+      "apps": {
+        "mode": "all",
+        "list": [],
+        "blocked": [],
+        "kill_switch": false
+      },
+      "tun_exclude": [
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "224.0.0.0/3",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8"
+      ],
+      "rules": [],
+      "final": "vpn"
+    }
+  },
+  "requirements": {
+    "kill_switch": true,
+    "dns": "tunnel",
+    "ipv6": "block_unless_tunneled",
+    "certificate_verification": true
+  },
+  "place_order": {
+    "rule": "nearest"
+  },
+  "choice": {
+    "place": null,
+    "protocol": "trojan"
+  },
+  "nodes": []
+}

@@ -1,0 +1,19 @@
+{
+  "status": "active",
+  "vpn_blocked": false,
+  "paid": true,
+  "can_choose_server": true,
+  "place_order": {"rule": "nearest"},
+  "countries": [
+    {"country": "DE", "available": true, "cities": [
+      {"city": "Nuremberg", "city_local": {"ru": "Нюрнберг"}, "busy": false,
+       "speed": {"down_mbps": 480, "up_mbps": 300, "measured_at": "2026-10-24T06:00:00Z", "samples": 12},
+       "protocols": ["vless_reality", "vless_xhttp", "hysteria2", "future_profile"]},
+      {"city": "Frankfurt", "city_local": {"ru": "Франкфурт"}, "busy": true, "speed": null, "protocols": ["vless_reality"]}
+    ]},
+    {"country": "FI", "available": true, "cities": [
+      {"city": "Helsinki", "city_local": {}, "busy": false, "speed": null, "protocols": ["vless_reality", "trojan"]}
+    ]},
+    {"country": "US", "available": false, "locked": "paid_only", "cities": []}
+  ]
+}

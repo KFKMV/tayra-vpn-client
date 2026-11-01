@@ -1,0 +1,8 @@
+# Тексты интерфейса (docs/06-i18n-and-themes.md): шаблон — английский, полные переводы — en и ru. ARB — экспорт словарей
+# VPN-system (make arb, разделы app и errors; S13 плана #91), вручную не править; остальные языки до вычитки показывают
+# английский.
+arb-dir: lib/l10n
+template-arb-file: app_en.arb
+output-localization-file: app_localizations.dart
+output-class: AppLocalizations
+nullable-getter: false

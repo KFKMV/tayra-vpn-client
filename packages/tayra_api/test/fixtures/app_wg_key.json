@@ -1,0 +1,26 @@
+{
+  "device_id": 11,
+  "wg_protocol": "amneziawg",
+  "entry": {"id": 3, "name": "de-1", "country": "DE", "city": "Nuremberg", "available": true},
+  "endpoint": {
+    "id": "amneziawg",
+    "protocol": "amneziawg",
+    "port": 51822,
+    "host": "de.example.net",
+    "network": "udp",
+    "public_key": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=",
+    "awg": {"version": "3.1", "parameters": {"Jc": "6", "Jmax": "80", "Jmin": "40"}}
+  },
+  "peer": {
+    "protocol": "amneziawg",
+    "address": "10.168.3.4/32",
+    "tunnel_net": "10.168.3.0/24",
+    "gateway": "10.168.3.1",
+    "dns": ["10.168.3.1"],
+    "allowed_ips": ["0.0.0.0/0", "::/0"],
+    "mtu": 1280,
+    "keepalive": 25,
+    "ipv6": false
+  },
+  "gateway_changed": false
+}

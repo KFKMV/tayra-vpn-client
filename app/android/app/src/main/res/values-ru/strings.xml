@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Tayra VPN</string>
+    <string name="channel_status">Состояние VPN</string>
+    <string name="channel_switch">Переключения подключения</string>
+    <string name="channel_block_quiet">Блокировка приложений (тихо)</string>
+    <string name="status_connecting">Подключение…</string>
+    <string name="status_connecting_feed">Подключение: получение параметров…</string>
+    <string name="status_connecting_network">Подключение: ожидание сети…</string>
+    <string name="status_connecting_servers">Подключение: поиск адресов серверов…</string>
+    <string name="status_probing">Проверка вариантов подключения…</string>
+    <string name="status_connected">Подключено · %1$s</string>
+    <string name="status_checking">Подключено · %1$s · проверка…</string>
+    <string name="status_selecting">Поиск работающего варианта…</string>
+    <string name="status_reconnecting">Переподключение…</string>
+    <string name="status_disconnecting">Отключение…</string>
+    <string name="status_failed">Не подключено</string>
+    <string name="switch_title">Подключение переключено</string>
+    <string name="switch_text">%1$s не отвечает — переключено на %2$s</string>
+    <string name="switch_back_text">%1$s снова работает — переключено обратно</string>
+    <string name="switch_choice_text">Теперь %1$s</string>
+    <string name="switch_revert">Вернуть</string>
+    <string name="revert_failed_text">%1$s всё ещё не отвечает — остаётся %2$s</string>
+    <string name="failed_title">VPN не подключён</string>
+    <string name="failed_protocol">%1$s не отвечает. Откройте приложение и выберите «Авто» или другой протокол.</string>
+    <string name="failed_place">В месте %1$s не отвечает ни один протокол. Откройте приложение и выберите «Авто», чтобы использовать другие места.</string>
+    <string name="failed_none">Ни один вариант подключения не отвечает. Попробуйте позже или напишите в поддержку.</string>
+    <string name="failed_other">VPN остановлен (%1$s). Откройте приложение, чтобы узнать, что делать.</string>
+    <!-- Кнопки постоянного уведомления (VpnNotifications.status). -->
+    <string name="action_disconnect">Отключить</string>
+    <string name="action_cancel">Отменить</string>
+    <string name="action_connect">Подключить</string>
+    <!-- После установки обновления (vpn/AfterUpdate.kt, PackageReplacedReceiver). -->
+    <string name="channel_app_update">Обновления приложения</string>
+    <string name="app_updated_title">Tayra VPN обновлён до %1$s</string>
+    <string name="app_updated_open">Нажмите, чтобы открыть приложение.</string>
+    <string name="app_updated_reconnecting">VPN подключается снова. Нажмите, чтобы открыть приложение.</string>
+    <string name="app_updated_permission">VPN не подключён: Android снова просит разрешение VPN. Откройте приложение и нажмите «Подключить».</string>
+    <string name="app_updated_connected">VPN снова подключён.</string>
+    <string name="app_updated_failed">VPN не подключился снова (%1$s). Откройте приложение, чтобы подключить его.</string>
+    <string name="action_open">Открыть</string>
+    <!-- Плитка быстрых настроек (vpn/VpnTileService.kt). -->
+    <string name="tile_label">Tayra VPN</string>
+    <string name="tile_on">Подключено</string>
+    <string name="tile_connecting">Подключение…</string>
+    <string name="tile_disconnecting">Отключение…</string>
+    <string name="tile_off">Не подключено</string>
+    <string name="tile_failed">Не подключено: откройте приложение</string>
+    <string name="settings_failed_title">Настройки не применились</string>
+    <string name="settings_failed_text">VPN не смог применить новые настройки устройства и отключился (%1$s). Нажмите «Подключить», чтобы включить его с ними.</string>
+    <string name="block_session">Tayra: блокировка приложений</string>
+    <string name="status_blocking_all">Kill switch: без VPN приложения не выходят в интернет</string>
+    <plurals name="status_blocking_apps">
+        <item quantity="one">Tayra блокирует %d приложение</item>
+        <item quantity="few">Tayra блокирует %d приложения</item>
+        <item quantity="many">Tayra блокирует %d приложений</item>
+        <item quantity="other">Tayra блокирует %d приложения</item>
+    </plurals>
+    <string name="block_problem_title">Блокировка приложений не действует</string>
+    <string name="block_problem_permission">У Tayra нет разрешения VPN или выбран другой VPN: приложения из «Без интернета» выходят в интернет. Откройте Tayra, чтобы это исправить.</string>
+    <string name="block_problem_revoked">Включён другой VPN или Tayra выключена в настройках VPN: блокировка приложений снята. Откройте Tayra, чтобы вернуть её.</string>
+    <string name="block_problem_other">Android не дал Tayra поднять блокирующий VPN (%1$s): приложения не блокируются. Откройте Tayra.</string>
+    <!-- Постоянная VPN Android: пауза после «Отключить» (vpn/AlwaysOnHold.kt, docs/07). -->
+    <string name="hold_session_pause">Tayra VPN: пауза</string>
+    <string name="status_paused_direct">На паузе: трафик идёт напрямую, без VPN</string>
+    <string name="status_paused_blocked">На паузе: соединения заблокированы (в Android включено «Блокировать соединения без VPN»)</string>
+    <string name="failed_permission">Tayra нужно разрешение VPN. Откройте приложение и нажмите «Подключить»: Android спросит разрешение.</string>
+    <!-- VPN передан другому приложению (onRevoke; vpn/AutoStart.kt, docs/07, «Передача VPN другому приложению»). -->
+    <string name="handed_over_title">VPN передан другому приложению</string>
+    <string name="handed_over_text">Android отдал VPN другому приложению или Tayra выключили в настройках VPN. Tayra сама не переподключается. Нажмите «Подключить», чтобы вернуть VPN.</string>
+    <string name="handed_over_text_blocking">Android отдал VPN другому приложению или Tayra выключили в настройках VPN. Tayra сама не переподключается. Пока работает другой VPN, блокировка приложений Tayra (и «Блокировать интернет без VPN») не действует. Нажмите «Подключить», чтобы вернуть VPN.</string>
+    <!-- Подключение при включении телефона не состоялось (BootReceiver; vpn/AutoStart.kt, docs/07). -->
+    <string name="boot_title">Tayra не подключилась при включении телефона</string>
+    <string name="boot_other_vpn">Работает другое VPN-приложение, и Tayra не стала его выключать. Откройте Tayra и нажмите «Подключить», если нужен VPN Tayra.</string>
+    <string name="boot_no_permission">У Tayra нет разрешения VPN или «Постоянная VPN» назначена другому приложению. Откройте приложение и нажмите «Подключить».</string>
+    <string name="boot_signed_out">Вы не вошли в Tayra на этом телефоне. Откройте приложение и войдите.</string>
+    <string name="boot_no_feed">Сохранённых параметров подключения ещё нет. Откройте приложение: Tayra получит их с панели.</string>
+    <string name="boot_start_failed">Android не дал Tayra запустить VPN-службу (%1$s). Откройте приложение и нажмите «Подключить».</string>
+</resources>

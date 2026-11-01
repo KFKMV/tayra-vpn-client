@@ -1,0 +1,72 @@
+package winsvc
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+// TestClientPolicy — служба принимает только Tayra.exe из своей папки, в интерактивной сессии, от пользователя этой
+// сессии, с уровнем «идентификация»; в причине отказа нет SID и полного пути клиента.
+func TestClientPolicy(t *testing.T) {
+	p := ClientPolicy{Image: `C:\Program Files\Tayra\Tayra.exe`}
+	good := ClientIdentity{PID: 100, Image: `c:\program files\tayra\TAYRA.EXE`, ProcessSession: 1, TokenSession: 1,
+		TokenUser: "S-1-5-21-1-2-3-1001", Level: LevelIdentification, SessionUser: "S-1-5-21-1-2-3-1001"}
+	if err := p.Check(good); err != nil {
+		t.Fatalf("good client: %v", err)
+	}
+	cases := map[string]struct {
+		edit func(*ClientIdentity)
+		want string
+	}{
+		"other image":   {func(c *ClientIdentity) { c.Image = `C:\Users\u\Downloads\Tayra.exe` }, "is not"},
+		"other name":    {func(c *ClientIdentity) { c.Image = `C:\Program Files\Tayra\evil.exe` }, `"evil.exe"`},
+		"session 0":     {func(c *ClientIdentity) { c.ProcessSession, c.TokenSession = 0, 0 }, "session 0"},
+		"anonymous":     {func(c *ClientIdentity) { c.Level = LevelAnonymous }, "level anonymous"},
+		"impersonation": {func(c *ClientIdentity) { c.Level = LevelImpersonation }, "level impersonation"},
+		"token session": {func(c *ClientIdentity) { c.TokenSession = 2 }, "token session 2"},
+		"no user":       {func(c *ClientIdentity) { c.SessionUser, c.SessionUserErr = "", errors.New("privilege not held") }, "privilege not held"},
+		"other user":    {func(c *ClientIdentity) { c.SessionUser = "S-1-5-21-1-2-3-1002" }, "not the user of session 1"},
+		"empty image":   {func(c *ClientIdentity) { c.Image = "" }, "is not"},
+	}
+	for name, tc := range cases {
+		id := good
+		tc.edit(&id)
+		err := p.Check(id)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want %q", name, err, tc.want)
+			continue
+		}
+		if strings.Contains(err.Error(), "S-1-5-21") || strings.Contains(err.Error(), `Users\u`) {
+			t.Errorf("%s: reason has personal data: %v", name, err)
+		}
+	}
+	if err := (ClientPolicy{}).Check(good); err == nil {
+		t.Error("policy without an image accepted a client")
+	}
+}
+
+// TestServiceSID — SID службы по имени, как его выводит Windows (вектор — NT SERVICE\TrustedInstaller).
+func TestServiceSID(t *testing.T) {
+	if got := ServiceSID("TrustedInstaller"); got != "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" {
+		t.Fatalf("TrustedInstaller: %s", got)
+	}
+	if ServiceSID("tayravpn") != ServiceSID(ServiceName) {
+		t.Fatal("service sid depends on the case of the name")
+	}
+}
+
+// TestDefaultsInLog — каждое значение по умолчанию и отметка «без подписи» — в строках журнала при запуске.
+func TestDefaultsInLog(t *testing.T) {
+	c := Defaults(`C:\ProgramData\Tayra`, `C:\Program Files\Tayra\tayra-service.exe`, false)
+	if c.ClientImage != `C:\Program Files\Tayra\Tayra.exe` && !strings.HasSuffix(c.ClientImage, "Tayra.exe") {
+		t.Fatalf("client image %s", c.ClientImage)
+	}
+	text := strings.Join(c.LogLines(), "\n")
+	for _, want := range []string{"1048576 bytes per file", "3 old files kept", "hello within 5s", "frame limit 16777216",
+		CmdPipe, EventsPipe, "unsigned build: publisher not checked", "build " + Build, "ipc protocol 1"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("log lines lack %q:\n%s", want, text)
+		}
+	}
+}

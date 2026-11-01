@@ -1,0 +1,49 @@
+# Приложение Tayra VPN для Android (docs/01-architecture.md). Версия Flutter закреплена в .fvmrc в корне
+# репозитория; версия приложения — здесь (versionName+versionCode) и в lib/src/version.dart (сверяет тест).
+name: tayra_vpn
+description: Tayra VPN for Android.
+publish_to: none
+version: 0.9.0+22
+
+environment:
+  sdk: ^3.13.0
+  flutter: 3.47.7
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  # SHA-256 скачанного APK и key_id ключа списка версий (обновления, docs/07). BSD-3-Clause.
+  crypto: ^3.0.7
+  # Проверка подписи Ed25519 списка версий (обновления, docs/ci-signing.md). Apache-2.0.
+  cryptography: ^2.9.0
+  # Канал службы Windows через dart:ffi (calloc, строки UTF-16; lib/src/platform/windows). BSD-3-Clause.
+  ffi: ^2.2.0
+  flutter_secure_storage: ^11.2.0
+  http: ^1.6.0
+  intl: any
+  shared_preferences: ^2.5.6
+  # «Поделиться» журналом (файл для поддержки). BSD-3-Clause.
+  share_plus: ^13.3.1
+  tayra_api:
+    path: ../packages/tayra_api
+  # Кабинет, оплата и ссылки t.me — Custom Tabs и внешние приложения. BSD-3-Clause.
+  url_launcher: ^6.3.3
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+  # Генератор моста Kotlin ↔ Dart (pigeons/vpn_api.dart); версия закреплена — от неё зависит сгенерированный код.
+  pigeon: 29.0.8
+
+flutter:
+  generate: true
+  uses-material-design: true
+  # Тексты лицензий для страницы «Лицензии» (lib/src/licenses.dart): пишет tool/component-licenses.sh, вручную не
+  # править; совпадение с go.mod и build.gradle.kts сверяет CI.
+  assets:
+    - assets/licenses/
+    - assets/licenses/go/
+    - assets/licenses/android/

@@ -1,0 +1,16 @@
+{
+  "sign_in": {
+    "email": {"available": true, "reason": null},
+    "telegram": {"available": true, "reason": null, "bot_id": 7000001, "bot_username": "tayra_login_bot"},
+    "google": {"available": true, "reason": null}
+  },
+  "features": {},
+  "clients": [],
+  "min_client_versions": {"android": 1},
+  "support_contact": {"text": "@tayra_support", "url": "https://t.me/tayra_support"},
+  "terms_version": "2026-10-01",
+  "cabinet_url": "https://app.example.net",
+  "legal": null,
+  "api_endpoints": ["https://app.example.net", "https://api.backup.example.org"],
+  "sub_endpoints": ["https://sub.example.net"]
+}

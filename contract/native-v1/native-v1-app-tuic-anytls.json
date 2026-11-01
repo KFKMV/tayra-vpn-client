@@ -1,0 +1,158 @@
+{
+  "schema_version": 1,
+  "active": true,
+  "vpn_blocked": false,
+  "over_device_limit": false,
+  "expires_at": "2026-10-10T13:00:00Z",
+  "update_minutes": 1,
+  "node_selection": "available",
+  "pinned": true,
+  "pin_unavailable": false,
+  "settings": {
+    "lan_bypass": true,
+    "protocol": "tuic",
+    "routing": {
+      "mode": "all",
+      "apps": {
+        "mode": "all",
+        "list": [],
+        "blocked": [],
+        "kill_switch": false
+      },
+      "tun_exclude": [
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "224.0.0.0/3",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8"
+      ],
+      "rules": [],
+      "final": "vpn"
+    }
+  },
+  "requirements": {
+    "kill_switch": true,
+    "dns": "tunnel",
+    "ipv6": "block_unless_tunneled",
+    "certificate_verification": true
+  },
+  "place_order": {
+    "rule": "nearest"
+  },
+  "choice": {
+    "place": {
+      "country": "DE",
+      "city": "Nuremberg"
+    },
+    "protocol": "tuic"
+  },
+  "nodes": [
+    {
+      "name": "de-1",
+      "label": "🇩🇪 Нюрнберг",
+      "country": "DE",
+      "city": "Nuremberg",
+      "city_local": {
+        "ru": "Нюрнберг"
+      },
+      "exit_ipv6": true,
+      "choice_place": true,
+      "endpoints": [
+        {
+          "device_uuid": "11111111-2222-3333-4444-555555555555",
+          "engine": "xray",
+          "profile": "vless_reality",
+          "profile_label": "VLESS Reality",
+          "choice_protocol": false,
+          "endpoint": {
+            "id": "vless-reality",
+            "protocol": "vless",
+            "port": 443,
+            "host": "de.example.net",
+            "network": "raw",
+            "security": "reality",
+            "server_name": "www.example.com",
+            "public_key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+            "short_id": "ab12",
+            "flow": "xtls-rprx-vision"
+          },
+          "credential": "11111111-2222-3333-4444-555555555555"
+        },
+        {
+          "device_uuid": "11111111-2222-3333-4444-555555555555",
+          "engine": "sing-box",
+          "profile": "tuic",
+          "profile_label": "TUIC v5",
+          "choice_protocol": true,
+          "endpoint": {
+            "id": "tuic",
+            "protocol": "tuic",
+            "port": 24005,
+            "host": "de.example.net",
+            "network": "udp",
+            "security": "tls",
+            "server_name": "edge3x.k7fq2m.example.com",
+            "alpn": [
+              "h3"
+            ]
+          },
+          "credential": "11111111-2222-3333-4444-555555555555"
+        },
+        {
+          "device_uuid": "11111111-2222-3333-4444-555555555555",
+          "engine": "sing-box",
+          "profile": "anytls",
+          "profile_label": "AnyTLS",
+          "choice_protocol": false,
+          "endpoint": {
+            "id": "anytls",
+            "protocol": "anytls",
+            "port": 24006,
+            "host": "de.example.net",
+            "network": "raw",
+            "security": "tls",
+            "server_name": "edge3x.k7fq2m.example.com"
+          },
+          "credential": "11111111-2222-3333-4444-555555555555"
+        }
+      ]
+    },
+    {
+      "name": "fi-1",
+      "label": "🇫🇮 Helsinki",
+      "country": "FI",
+      "city": "Helsinki",
+      "city_local": {},
+      "exit_ipv6": false,
+      "choice_place": false,
+      "endpoints": [
+        {
+          "device_uuid": "11111111-2222-3333-4444-555555555555",
+          "engine": "sing-box",
+          "profile": "ss_shadowtls",
+          "profile_label": "Shadowsocks-2022 + ShadowTLS",
+          "choice_protocol": false,
+          "endpoint": {
+            "id": "shadowtls",
+            "protocol": "shadowsocks",
+            "port": 443,
+            "host": "fi.example.net",
+            "ss_method": "2022-blake3-aes-128-gcm",
+            "ss_server_key": "AwMDAwMDAwMDAwMDAwMDAw==",
+            "shadowtls": {
+              "version": 3,
+              "server_name": "www.example.org",
+              "password": "pppppppppppppppp"
+            },
+            "udp_over_tcp": 2
+          },
+          "credential": "AwMDAwMDAwMDAwMDAwMDAw==:tMXRQdARQapAkkmL6ARJyw=="
+        }
+      ]
+    }
+  ]
+}

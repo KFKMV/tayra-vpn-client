@@ -1,0 +1,74 @@
+package winsvc
+
+import (
+	"fmt"
+	"path/filepath"
+	"time"
+)
+
+// Build — сборка службы, ставится при сборке: -ldflags "-X github.com/kfkmv/android-vpn-client/core/winsvc.Build=<версия>"
+// (workflow windows.yml берёт версию из app/pubspec.yaml). Без метки — "dev": так видно в журнале и в ответе hello, что
+// служба собрана не CI.
+var Build = "dev"
+
+// ServiceName — имя службы в SCM; её SID — NT SERVICE\TayraVpn (ServiceSID).
+const ServiceName = "TayraVpn"
+
+// ServiceDisplayName — название в «Службах».
+const ServiceDisplayName = "Tayra VPN"
+
+// ClientImageName — интерфейс, которого служба принимает в канале: <папка службы>\Tayra.exe.
+const ClientImageName = "Tayra.exe"
+
+// Config — параметры службы. Значения по умолчанию — Defaults; все они пишутся в журнал при запуске (LogLines):
+// скрытых подстановок нет (правила проекта; docs/07-configuration.md, «Служба Windows»).
+type Config struct {
+	// DataDir — папка данных: C:\ProgramData\Tayra у службы (из FOLDERID_ProgramData), своя у режима --console.
+	DataDir string
+	// Console — режим --console: служба запущена в терминале, а не SCM (отладка); журнал — ещё и в stderr.
+	Console bool
+	// ClientImage — путь интерфейса, которого служба принимает: <папка tayra-service.exe>\Tayra.exe.
+	ClientImage string
+	// LogMaxBytes — размер файла журнала, после которого он сменяется (service.log → service.log.1).
+	LogMaxBytes int64
+	// LogKeep — сколько прежних файлов журнала хранить (service.log.1 … service.log.N).
+	LogKeep int
+	// HelloTimeout — сколько ждать hello после подключения к каналу.
+	HelloTimeout time.Duration
+}
+
+// Значения по умолчанию (docs/07-configuration.md, «Служба Windows»):
+//   - журнал 1 МиБ и 3 прежних файла — до 4 МиБ на диске; день обычной работы — десятки КиБ;
+//   - hello за 5 с — интерфейс шлёт его сразу после подключения; дольше — клиент завис или это не наш клиент, канал
+//     освобождается.
+const (
+	DefaultLogMaxBytes  = 1 << 20
+	DefaultLogKeep      = 3
+	DefaultHelloTimeout = 5 * time.Second
+)
+
+// Defaults — параметры с папкой данных dataDir и интерфейсом рядом с исполняемым файлом службы exe.
+func Defaults(dataDir, exe string, console bool) Config {
+	return Config{DataDir: dataDir, Console: console, ClientImage: filepath.Join(filepath.Dir(exe), ClientImageName),
+		LogMaxBytes: DefaultLogMaxBytes, LogKeep: DefaultLogKeep, HelloTimeout: DefaultHelloTimeout}
+}
+
+// StateDir — секреты службы под DPAPI (state\).
+func (c Config) StateDir() string { return filepath.Join(c.DataDir, "state") }
+
+// LogDir — журнал службы (log\).
+func (c Config) LogDir() string { return filepath.Join(c.DataDir, "log") }
+
+// LogLines — параметры для журнала при запуске: все значения по умолчанию видны.
+func (c Config) LogLines() []string {
+	return []string{
+		fmt.Sprintf("service %s build %s, ipc protocol %d, console %t", ServiceName, Build, ProtocolVersion, c.Console),
+		fmt.Sprintf("data dir %s (state %s, log %s)", c.DataDir, c.StateDir(), c.LogDir()),
+		fmt.Sprintf("log: %d bytes per file, %d old files kept", c.LogMaxBytes, c.LogKeep),
+		fmt.Sprintf("ipc pipes %s and %s, hello within %s, frame limit %d bytes", CmdPipe, EventsPipe, c.HelloTimeout, MaxFrame),
+		fmt.Sprintf("ipc client accepted: %s, interactive session, the session user, identification level", c.ClientImage),
+		// Подписи ещё нет (OV-сертификат ТОО «Tayra Digital» не выпущен): издатель клиента не проверяется, и это
+		// написано в журнале при каждом запуске (docs/08-windows-architecture.md, «Подпись»).
+		"unsigned build: publisher not checked",
+	}
+}

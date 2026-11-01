@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Значок приложения — основной знак Tayra (VPN-system brand/README.md): тайра в профиль на янтарном фоне.
+     Слои выгружены из brand/tayra-foreground.svg и brand/tayra-monochrome.svg (mipmap-*dpi, 108 dp). Прежняя
+     буква T на янтарном фоне убрана: её путали со знаком Т-Банка (полевой отчёт 26.10.2026). -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/tayra_amber" />
+    <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+    <monochrome android:drawable="@mipmap/ic_launcher_monochrome" />
+</adaptive-icon>

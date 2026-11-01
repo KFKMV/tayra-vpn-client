@@ -1,0 +1,1 @@
+{"method": "email", "code": {"channel": "email", "to": "a***@example.org", "request": "dreq1", "expires_at": "2026-10-24T10:10:00Z"}, "due_if_confirmed": "2026-10-26T10:00:00Z"}

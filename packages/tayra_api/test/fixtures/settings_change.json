@@ -1,0 +1,6 @@
+{
+  "settings": {"lan_bypass": true, "vpn_routes_on": true, "vpn_routes": ["example.com"], "direct_routes_on": false, "direct_routes": [], "vpn_apps_on": false, "vpn_apps": [], "direct_apps_on": false, "direct_apps": [], "blocked_apps_on": false, "blocked_apps": [], "app_kill_switch": false, "protocol": "hysteria2", "block_reports": true, "push_updates": false},
+  "switched_off": ["push_updates"],
+  "removed": {"direct_routes": ["example.com"]},
+  "config_update_required": false
+}

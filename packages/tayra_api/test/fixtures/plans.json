@@ -1,0 +1,9 @@
+{
+  "plans": [
+    {"id": 3, "code": "standard_1m", "tier": "standard", "months": 1, "period_days": 30, "devices": 5, "family": false,
+     "prices": [{"currency": "RUB", "amount": 29900, "exponent": 2, "per_month": 29900, "discount_percent": null},
+                {"currency": "USD", "amount": 399, "exponent": 2, "per_month": 399, "discount_percent": null}]},
+    {"id": 4, "code": "standard_12m", "tier": "standard", "months": 12, "period_days": 365, "devices": 5, "family": false,
+     "prices": [{"currency": "RUB", "amount": 299000, "exponent": 2, "per_month": 24917, "discount_percent": 17}]}
+  ]
+}

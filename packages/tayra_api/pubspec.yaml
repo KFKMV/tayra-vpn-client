@@ -1,0 +1,17 @@
+# Тонкий клиент API аккаунта Tayra (/v1) и типы ленты native-v1 — чистый Dart, без Flutter: тесты идут обычным
+# `dart test`. Типы повторяют схемы OpenAPI VPN-system (internal/api/openapi/account-v1.yaml); генерация из OpenAPI —
+# в плане (docs/01-architecture.md, «Клиент API»).
+name: tayra_api
+description: Tayra account API client and native-v1 feed types.
+publish_to: none
+version: 0.1.0
+
+environment:
+  sdk: ^3.13.0
+
+dependencies:
+  http: ^1.6.0
+
+dev_dependencies:
+  lints: ^6.1.0
+  test: ^1.33.0

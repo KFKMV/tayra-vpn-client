@@ -1,0 +1,9 @@
+{
+  "device": {"id": 21, "name": "Google Pixel 8", "type": "app",
+    "settings": {"lan_bypass": true, "vpn_routes_on": false, "vpn_routes": [], "direct_routes_on": false, "direct_routes": [], "vpn_apps_on": false, "vpn_apps": [], "direct_apps_on": false, "direct_apps": [], "blocked_apps_on": false, "blocked_apps": [], "app_kill_switch": false, "protocol": "auto", "block_reports": true, "push_updates": false},
+    "exit": null, "speed_limit_mbps": null, "over_limit": false, "last_seen_at": null, "created_at": "2026-10-24T10:00:00Z"},
+  "token": "devtok21",
+  "subscription_url": "https://sub.example.net/sub/devtok21",
+  "config_url": "https://sub.example.net/sub/devtok21?format=native-v1",
+  "reused": false
+}

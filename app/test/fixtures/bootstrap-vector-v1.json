@@ -1,0 +1,36 @@
+{
+  "comment": "appbootstrap v1 test vector (VPN-system internal/appbootstrap, go test -run TestVector -update)",
+  "app_private_key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+  "app_public_key": "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw",
+  "package": "TAYRA1.ZLEBsdC-WocEvQePmJUAH8A-jp-VIvGI3RKNmEbUhGaBgoOEhYaHiImKi4xzDot9gebX5kv0VNX859vh-EuzYWZ6YrxQSL1jeNGYWsXxV3W6nRPFDEng5yZ-oq2CoOLI1iczG7F79BIYrhpIoPkn8poUOiSOFSKX_5gJo_8hVvqOOFCeVwrUS8O1rrSwpyLrf93QIVxKno4PhhCDZxa-qUmd0L7jnGtEyCqCmKJDoMXjX09fzhAMZeXzHjF31URaTnMTD7ObLeaVr8CtIL-C0lJ0Agj7BN_r1ZFbTPar2yINCvCXGZIaqOFd5bEnunw4MAYkr7kV2Ta5T5ZMLb-iOYRKRPyMVkHY2Oh7xMfFyula8iwHm7gQEVlA2tPua2d65APN9LNLyLfgfCcZzxpTbCK6YC1l5Jt5eY2qk9R4WPpZJE0VOil-J5M_qQwRPfF5nFsCsZiADqbSk1cXvQ",
+  "payload": {
+    "v": 1,
+    "created_at": "2026-10-26T12:00:00Z",
+    "expires_at": "2026-10-26T12:10:00Z",
+    "user_id": 42,
+    "session": {
+      "token": "test-session-token",
+      "first_use_by": "2026-10-26T12:10:00Z"
+    },
+    "device": {
+      "id": 7,
+      "name": "Android",
+      "config_url": "https://sub.example.net/sub/test-device-token?format=native-v1"
+    },
+    "feed": {
+      "schema_version": 1,
+      "active": true,
+      "nodes": []
+    },
+    "feed_nodes": 0,
+    "feed_nodes_total": 0,
+    "feed_endpoints": 0,
+    "api_endpoints": [
+      "https://app.example.net",
+      "https://reserve.example.org"
+    ],
+    "sub_endpoints": [
+      "https://sub.example.net"
+    ]
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "id": 7,
+  "email": "a@example.org",
+  "telegram_id": null,
+  "telegram_username": null,
+  "created_at": "2026-10-20T10:00:00Z",
+  "signup_method": "email",
+  "two_factor_enabled": false,
+  "vpn_blocked": false,
+  "google": null,
+  "sign_in": {"email": {"active": true, "reason": null}, "telegram": {"active": false, "reason": "telegram_not_linked"},
+    "google": {"active": false, "reason": "google_not_linked"}},
+  "access": {"scope": "full"},
+  "diagnostics_request": null
+}

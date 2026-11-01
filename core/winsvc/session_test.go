@@ -1,0 +1,368 @@
+package winsvc
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/kfkmv/android-vpn-client/core/coreerr"
+	"github.com/kfkmv/android-vpn-client/core/coreinfo"
+)
+
+type memLog struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *memLog) Log(level, message string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, level+" "+message)
+}
+
+func (l *memLog) text() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.lines, "\n")
+}
+
+func newTestServer(t *testing.T) (*Server, *memLog) {
+	t.Helper()
+	l := &memLog{}
+	s, err := NewServer(ServerOptions{Log: l, Build: "test-build", HelloTimeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, l
+}
+
+// client — сторона интерфейса поверх net.Pipe.
+type client struct {
+	t  *testing.T
+	c  net.Conn
+	id uint64
+}
+
+func (c *client) send(method string, params any) uint64 {
+	c.t.Helper()
+	c.id++
+	req := map[string]any{"id": c.id, "method": method}
+	if params != nil {
+		req["params"] = params
+	}
+	c.raw(req)
+	return c.id
+}
+
+func (c *client) raw(v any) {
+	c.t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	if err := WriteFrame(c.c, b); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+func (c *client) recv() Response {
+	c.t.Helper()
+	if err := c.c.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		c.t.Fatal(err)
+	}
+	b, err := ReadFrame(c.c)
+	if err != nil {
+		c.t.Fatalf("read response: %v", err)
+	}
+	var r Response
+	if err := json.Unmarshal(b, &r); err != nil {
+		c.t.Fatal(err)
+	}
+	return r
+}
+
+func (c *client) hello() HelloResult {
+	c.t.Helper()
+	id := c.send(MethodHello, HelloParams{Protocol: ProtocolVersion, Build: "0.1.20+21"})
+	r := c.recv()
+	if r.ID != id || r.Error != nil {
+		c.t.Fatalf("hello: %+v", r)
+	}
+	var h HelloResult
+	if err := json.Unmarshal(r.Result, &h); err != nil {
+		c.t.Fatal(err)
+	}
+	return h
+}
+
+// serveCmd — ServeCmd на одном конце net.Pipe, клиент — на другом; done — итог ServeCmd.
+func serveCmd(t *testing.T, s *Server, verify VerifyFunc) (*client, <-chan error) {
+	t.Helper()
+	a, b := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- s.ServeCmd(context.Background(), a, verify) }()
+	t.Cleanup(func() { b.Close() }) // конец теста: соединение уже могло закрыться сервером
+	return &client{t: t, c: b}, done
+}
+
+func accept() error { return nil }
+
+func wait(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not finish")
+		return nil
+	}
+}
+
+// TestHelloAndStatus — hello: версия протокола, сборка службы и ядра, подписи нет; status: «не подключено» и движки
+// сборки — тот же список, что engines() на Android (coreinfo.Engines).
+func TestHelloAndStatus(t *testing.T) {
+	s, l := newTestServer(t)
+	c, done := serveCmd(t, s, accept)
+	h := c.hello()
+	if h.Protocol != ProtocolVersion || h.Build != "test-build" || h.Core != coreinfo.Version || h.Signed {
+		t.Fatalf("hello result %+v", h)
+	}
+	id := c.send(MethodStatus, nil)
+	r := c.recv()
+	if r.ID != id || r.Error != nil {
+		t.Fatalf("status: %+v", r)
+	}
+	var st Status
+	if err := json.Unmarshal(r.Result, &st); err != nil {
+		t.Fatal(err)
+	}
+	want, err := coreinfo.Engines()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.State != StateDisconnected || st.Core != coreinfo.Version || st.Protocol != ProtocolVersion || len(st.Engines) != len(want) {
+		t.Fatalf("status %+v", st)
+	}
+	for i, e := range st.Engines {
+		if e.Name != want[i].Name || e.Version != want[i].Version || e.Built != want[i].Built {
+			t.Errorf("engine %d: %+v, want %+v", i, e, want[i])
+		}
+	}
+	if err := c.c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := wait(t, done); err != nil {
+		t.Fatalf("client closed: %v", err)
+	}
+	if !strings.Contains(l.text(), `client build "0.1.20+21" connected`) {
+		t.Errorf("log: %s", l.text())
+	}
+}
+
+// TestVersionMismatch — другая версия протокола: ipc_version_mismatch с обеими версиями в тексте, соединение закрыто.
+func TestVersionMismatch(t *testing.T) {
+	s, _ := newTestServer(t)
+	c, done := serveCmd(t, s, accept)
+	c.send(MethodHello, HelloParams{Protocol: ProtocolVersion + 1, Build: "new"})
+	r := c.recv()
+	if r.Error == nil || r.Error.Code != CodeVersionMismatch || !strings.Contains(r.Error.Message, "client protocol 2, service protocol 1") {
+		t.Fatalf("response %+v", r)
+	}
+	if err := wait(t, done); errCode(err) != CodeVersionMismatch {
+		t.Fatalf("serve: %v", err)
+	}
+}
+
+// TestClientRejected — проверка клиента отказала: только ipc_client_rejected (ни версий, ни сборки службы), причина —
+// в ошибке ServeCmd для журнала службы, соединение закрыто. Проверка — после первого кадра, до разбора hello.
+func TestClientRejected(t *testing.T) {
+	s, _ := newTestServer(t)
+	c, done := serveCmd(t, s, func() error { return errors.New("client image \"evil.exe\" is not C:\\Tayra\\Tayra.exe") })
+	c.send(MethodHello, HelloParams{Protocol: ProtocolVersion, Build: "x"})
+	r := c.recv()
+	if r.Error == nil || r.Error.Code != CodeClientRejected || r.Result != nil || strings.Contains(r.Error.Message, "test-build") {
+		t.Fatalf("response %+v", r)
+	}
+	err := wait(t, done)
+	var rej *RejectedError
+	if !errors.As(err, &rej) || !strings.Contains(err.Error(), "evil.exe") {
+		t.Fatalf("serve: %v", err)
+	}
+}
+
+// TestHelloRequired — первым не hello — ipc_hello_required и закрытие; hello второй раз — та же ошибка, соединение живо.
+func TestHelloRequired(t *testing.T) {
+	s, _ := newTestServer(t)
+	c, done := serveCmd(t, s, accept)
+	c.send(MethodStatus, nil)
+	if r := c.recv(); r.Error == nil || r.Error.Code != CodeHelloRequired {
+		t.Fatalf("response %+v", r)
+	}
+	if err := wait(t, done); errCode(err) != CodeHelloRequired {
+		t.Fatalf("serve: %v", err)
+	}
+
+	c, _ = serveCmd(t, s, accept)
+	c.hello()
+	c.send(MethodHello, HelloParams{Protocol: ProtocolVersion})
+	if r := c.recv(); r.Error == nil || r.Error.Code != CodeHelloRequired {
+		t.Fatalf("second hello %+v", r)
+	}
+	id := c.send(MethodStatus, nil)
+	if r := c.recv(); r.ID != id || r.Error != nil {
+		t.Fatalf("status after the second hello %+v", r)
+	}
+}
+
+// TestBadRequests — незнакомый метод, незнакомое поле, не JSON: ошибка с кодом и тем же id, соединение живо.
+func TestBadRequests(t *testing.T) {
+	s, _ := newTestServer(t)
+	c, _ := serveCmd(t, s, accept)
+	c.hello()
+	id := c.send("connect", nil)
+	if r := c.recv(); r.ID != id || r.Error == nil || r.Error.Code != CodeMethodUnknown {
+		t.Fatalf("unknown method %+v", r)
+	}
+	c.raw(map[string]any{"id": 42, "method": MethodStatus, "extra": true})
+	if r := c.recv(); r.ID != 42 || r.Error == nil || r.Error.Code != CodeFrameInvalid {
+		t.Fatalf("unknown field %+v", r)
+	}
+	if err := WriteFrame(c.c, []byte("not json")); err != nil {
+		t.Fatal(err)
+	}
+	if r := c.recv(); r.Error == nil || r.Error.Code != CodeFrameInvalid {
+		t.Fatalf("not json %+v", r)
+	}
+	id = c.send(MethodStatus, nil)
+	if r := c.recv(); r.ID != id || r.Error != nil {
+		t.Fatalf("status after bad requests %+v", r)
+	}
+}
+
+// TestHelloStrict — у hello незнакомое поле — ipc_frame_invalid и закрытие (опечатка не становится значением по
+// умолчанию).
+func TestHelloStrict(t *testing.T) {
+	s, _ := newTestServer(t)
+	c, done := serveCmd(t, s, accept)
+	c.send(MethodHello, map[string]any{"protocol": ProtocolVersion, "build": "x", "protocl": 1})
+	if r := c.recv(); r.Error == nil || r.Error.Code != CodeFrameInvalid {
+		t.Fatalf("response %+v", r)
+	}
+	if err := wait(t, done); errCode(err) != CodeFrameInvalid {
+		t.Fatalf("serve: %v", err)
+	}
+}
+
+// TestHelloTimeout — нет первого кадра за HelloTimeout — соединение закрыто с причиной.
+func TestHelloTimeout(t *testing.T) {
+	l := &memLog{}
+	s, err := NewServer(ServerOptions{Log: l, Build: "b", HelloTimeout: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, done := serveCmd(t, s, accept)
+	if err := wait(t, done); err == nil || !strings.Contains(err.Error(), "no hello within 50ms") {
+		t.Fatalf("serve: %v", err)
+	}
+}
+
+// TestFrameTooLargeCloses — длина кадра больше предела: ответ ipc_frame_too_large и закрытие (тело не читается).
+func TestFrameTooLargeCloses(t *testing.T) {
+	s, _ := newTestServer(t)
+	c, done := serveCmd(t, s, accept)
+	c.hello()
+	go func() {
+		// Заголовок с длиной больше предела; записи на net.Pipe ждут чтения — в отдельной горутине.
+		c.c.Write([]byte{0xff, 0xff, 0xff, 0x7f}) // итог проверяется ответом сервера
+	}()
+	if r := c.recv(); r.Error == nil || r.Error.Code != CodeFrameTooLarge {
+		t.Fatalf("response %+v", r)
+	}
+	if err := wait(t, done); errCode(err) != CodeFrameTooLarge {
+		t.Fatalf("serve: %v", err)
+	}
+}
+
+// TestHandlerErrors — паника обработчика — internal_error, служба жива; ошибка ядра — её код; ошибка без кода —
+// internal_error и строка журнала.
+func TestHandlerErrors(t *testing.T) {
+	s, l := newTestServer(t)
+	s.methods["boom"] = func(context.Context, json.RawMessage) (any, error) { panic("boom") }
+	s.methods["core"] = func(context.Context, json.RawMessage) (any, error) {
+		return nil, coreerr.New(coreerr.NotSupportedOnWindows, "tunnel")
+	}
+	s.methods["plain"] = func(context.Context, json.RawMessage) (any, error) { return nil, errors.New("disk full") }
+	c, _ := serveCmd(t, s, accept)
+	c.hello()
+	for method, code := range map[string]string{"boom": CodeInternal, "core": coreerr.NotSupportedOnWindows, "plain": CodeInternal} {
+		id := c.send(method, nil)
+		if r := c.recv(); r.ID != id || r.Error == nil || r.Error.Code != code {
+			t.Fatalf("%s: %+v", method, r)
+		}
+	}
+	id := c.send(MethodStatus, nil)
+	if r := c.recv(); r.ID != id || r.Error != nil {
+		t.Fatalf("status after errors %+v", r)
+	}
+	if text := l.text(); !strings.Contains(text, "panic in method boom") || !strings.Contains(text, "disk full") {
+		t.Errorf("log: %s", text)
+	}
+}
+
+// TestEvents — канал events: hello, сразу событие status, затем Publish; кадр клиента после hello — закрытие.
+func TestEvents(t *testing.T) {
+	s, _ := newTestServer(t)
+	a, b := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- s.ServeEvents(context.Background(), a, accept, func() any { return s.Status() }) }()
+	c := &client{t: t, c: b}
+	c.hello()
+	readEvent := func() Event {
+		t.Helper()
+		if err := b.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		f, err := ReadFrame(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var e Event
+		if err := json.Unmarshal(f, &e); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	if e := readEvent(); e.Event != EventStatus || !strings.Contains(string(e.Data), `"state":"disconnected"`) {
+		t.Fatalf("first event %+v", e)
+	}
+	// Publish доходит до подписчика; подписка появляется до первого события, так что событие не теряется.
+	if err := s.Publish(EventStatus, map[string]string{"state": "connecting"}); err != nil {
+		t.Fatal(err)
+	}
+	if e := readEvent(); e.Event != EventStatus || string(e.Data) != `{"state":"connecting"}` {
+		t.Fatalf("published event %+v", e)
+	}
+	c.send(MethodStatus, nil)
+	if err := wait(t, done); err == nil || !strings.Contains(err.Error(), "one-way") {
+		t.Fatalf("serve events: %v", err)
+	}
+}
+
+// TestCancelClosesConnection — остановка службы (ctx) закрывает и ждущие соединения.
+func TestCancelClosesConnection(t *testing.T) {
+	s, _ := newTestServer(t)
+	a, b := net.Pipe()
+	defer b.Close() // конец теста
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.ServeCmd(ctx, a, accept) }()
+	c := &client{t: t, c: b}
+	c.hello()
+	cancel()
+	wait(t, done) // важно, что ServeCmd вышел; ошибка чтения закрытого соединения ожидаема
+}

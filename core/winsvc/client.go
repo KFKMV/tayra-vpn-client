@@ -1,0 +1,84 @@
+package winsvc
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+)
+
+// Уровни олицетворения токена клиента канала (SECURITY_IMPERSONATION_LEVEL).
+const (
+	LevelAnonymous      = "anonymous"
+	LevelIdentification = "identification"
+	LevelImpersonation  = "impersonation"
+	LevelDelegation     = "delegation"
+)
+
+// ClientIdentity — кто подключился к каналу (Windows: identity_windows.go). Собирается после первого кадра:
+// GetNamedPipeClientProcessId → процесс (путь образа, сессия ProcessIdToSessionId); ImpersonateNamedPipeClient →
+// OpenThreadToken → RevertToSelf → пользователь, сессия и уровень олицетворения токена; WTSQueryUserToken → пользователь
+// этой сессии.
+type ClientIdentity struct {
+	PID   uint32
+	Image string
+	// ProcessSession — сессия процесса клиента (ProcessIdToSessionId).
+	ProcessSession uint32
+	// TokenSession — сессия токена клиента (TokenSessionId).
+	TokenSession uint32
+	// TokenUser — SID пользователя токена клиента.
+	TokenUser string
+	// Level — уровень олицетворения, который дал клиент (SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION).
+	Level string
+	// SessionUser — SID пользователя сессии (WTSQueryUserToken); "" и SessionUserErr — не узнать.
+	SessionUser    string
+	SessionUserErr error
+}
+
+// ClientPolicy — кого служба принимает в канал.
+type ClientPolicy struct {
+	// Image — полный путь Tayra.exe в папке службы (Config.ClientImage).
+	Image string
+}
+
+// Check — клиент принят (nil) или причина отказа для журнала службы. В причине нет SID и полного пути клиента: только
+// имя файла, номера сессий и уровень — этого хватает поддержке, а лишнего о пользователе журнал не хранит.
+//
+// Подписи нет (до OV-сертификата): издатель Tayra.exe не проверяется (WinVerifyTrust — в плане, docs/08). Путь
+// образа защищает ACL Program Files: обычный пользователь подменить Tayra.exe там не может.
+func (p ClientPolicy) Check(id ClientIdentity) error {
+	if p.Image == "" {
+		return errors.New("client policy has no image path")
+	}
+	if !samePath(id.Image, p.Image) {
+		return fmt.Errorf("client image %q is not %s", baseName(id.Image), p.Image)
+	}
+	if id.ProcessSession == 0 {
+		return errors.New("client process is in session 0, not an interactive session")
+	}
+	if id.Level != LevelIdentification {
+		return fmt.Errorf("client impersonation level %s, want %s", id.Level, LevelIdentification)
+	}
+	if id.TokenSession != id.ProcessSession {
+		return fmt.Errorf("client token session %d differs from its process session %d", id.TokenSession, id.ProcessSession)
+	}
+	if id.SessionUserErr != nil || id.SessionUser == "" {
+		return fmt.Errorf("user of session %d is unknown: %v", id.ProcessSession, id.SessionUserErr)
+	}
+	if !strings.EqualFold(id.TokenUser, id.SessionUser) {
+		return fmt.Errorf("client user is not the user of session %d", id.ProcessSession)
+	}
+	return nil
+}
+
+// samePath — пути Windows равны без учёта регистра и вида разделителей (пути образов NTFS регистр не различают).
+func samePath(a, b string) bool {
+	norm := func(s string) string { return strings.ReplaceAll(s, "/", `\`) }
+	return a != "" && strings.EqualFold(norm(a), norm(b))
+}
+
+// baseName — имя файла пути Windows на любой ОС (тесты на Linux).
+func baseName(p string) string {
+	p = strings.ReplaceAll(p, `\`, "/")
+	return filepath.Base(p)
+}

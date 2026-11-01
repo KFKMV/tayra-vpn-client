@@ -1,0 +1,1 @@
+{"error": "too many trials from this network today", "code": "trial_network_limit", "params": {"retry_at": "2026-10-25T08:00:00Z"}, "message": "С этой сети сегодня уже много пробных периодов.", "retry_at": "2026-10-25T08:00:00Z"}

@@ -1,0 +1,13 @@
+{
+  "status": "active",
+  "vpn_blocked": false,
+  "expires_at": "2027-01-24T10:00:00Z",
+  "current_until": "2026-11-24T10:00:00Z",
+  "plan": {"code": "standard_1m", "tier": "standard", "devices": 5},
+  "devices_used": 2,
+  "periods": [
+    {"plan": "standard_1m", "tier": "standard", "devices": 5, "state": "current", "starts_at": "2026-10-24T10:00:00Z", "ends_at": "2026-11-24T10:00:00Z", "over_limit_devices": 0},
+    {"plan": "standard_2m", "tier": "standard", "devices": 5, "state": "next", "starts_at": "2026-11-24T10:00:00Z", "ends_at": "2027-01-24T10:00:00Z", "over_limit_devices": 0}
+  ],
+  "trial": {"available": false, "reason": "used"}
+}

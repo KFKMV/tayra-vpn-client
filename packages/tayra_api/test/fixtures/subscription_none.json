@@ -1,0 +1,10 @@
+{
+  "status": "",
+  "vpn_blocked": false,
+  "expires_at": null,
+  "current_until": null,
+  "plan": null,
+  "devices_used": 0,
+  "periods": [],
+  "trial": {"available": true, "reason": null}
+}

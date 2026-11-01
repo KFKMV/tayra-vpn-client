@@ -1,0 +1,14 @@
+# Flutter/Dart
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+/build/
+# Сгенерировано flutter gen-l10n при каждой сборке (l10n.yaml).
+/lib/l10n/app_localizations*.dart
+# IDE
+.idea/
+*.iml
+.vscode/
