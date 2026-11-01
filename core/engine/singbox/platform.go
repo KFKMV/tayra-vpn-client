@@ -45,9 +45,11 @@ func (n NetworkInterface) valid() error {
 var interfaceTypes = map[string]C.InterfaceType{"wifi": C.InterfaceTypeWIFI, "cellular": C.InterfaceTypeCellular,
 	"ethernet": C.InterfaceTypeEthernet, "other": C.InterfaceTypeOther}
 
-// platform — adapter.PlatformInterface sing-box для службы Android (и для тестов на Linux): TUN по готовому
-// дескриптору (platform_tunfd.go; на Windows TUN откроет сам sing-box через Wintun — этап W1, platform_windows.go), защита сокетов через Protector, сеть телефона — из службы. Всё, чего платформа не делает (уведомления,
-// Wi-Fi, владелец соединения, оболочка, мосты), явно выключено: sing-box тогда не зовёт эти функции.
+// platform — adapter.PlatformInterface sing-box для службы Android (и для тестов на Linux) и службы Windows: TUN по
+// готовому дескриптору (platform_tunfd.go) или Wintun, который создаёт sing-tun (platform_windows.go); защита сокетов —
+// через Protector; сеть телефона — из службы (Android) или монитор маршрутов sing-box (Windows). Всё, чего платформа не
+// делает (уведомления, Wi-Fi, владелец соединения, оболочка, мосты), явно выключено: sing-box тогда не зовёт эти
+// функции.
 type platform struct {
 	tunFD     int
 	protector engine.Protector
@@ -74,7 +76,7 @@ func (p *platform) UsePlatformAutoDetectInterfaceControl() bool { return true }
 // AutoDetectInterfaceControl — каждый сокет sing-box наружу (direct, его собственные выходы, DNS) — через protect.
 func (p *platform) AutoDetectInterfaceControl(fd int) error {
 	if !p.protector.Protect(uintptr(fd)) {
-		return coreerr.New(coreerr.ProtectFailed, "sing-box socket: VpnService.protect returned false")
+		return coreerr.New(coreerr.ProtectFailed, "sing-box socket: the protector returned false")
 	}
 	return nil
 }
@@ -83,16 +85,12 @@ func (p *platform) UsePlatformInterface() bool { return true }
 
 func (p *platform) ProcessPlatformOptions(option.TunPlatformOptions) error { return nil }
 
-func (p *platform) UsePlatformDefaultInterfaceMonitor() bool { return true }
-
 func (p *platform) CreateDefaultInterfaceMonitor(logger.Logger) tun.DefaultInterfaceMonitor {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.monitor = &monitor{p: p}
 	return p.monitor
 }
-
-func (p *platform) UsePlatformNetworkInterfaces() bool { return true }
 
 func (p *platform) NetworkInterfaces() ([]adapter.NetworkInterface, error) {
 	p.mu.Lock()

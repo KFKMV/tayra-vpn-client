@@ -41,9 +41,6 @@ import (
 	"github.com/kfkmv/android-vpn-client/core/nativev1"
 )
 
-// directHostIP6 — AAAA сайтов теста: адрес, до которого мимо VPN не дойти (у сети под туннелем IPv6 нет).
-const directHostIP6 = "2001:db8::20"
-
 func TestLiveProfilesDirectSites(t *testing.T) {
 	if os.Getenv("TAYRA_NETNS") != "1" {
 		reexecInNetns(t)

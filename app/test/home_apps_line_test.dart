@@ -142,6 +142,15 @@ void main() {
       'Tayra блокирует 3 приложения',
       false,
     ));
+    // Windows: kill switch службы держит без туннеля — строка ошибкой, в любом состоянии (и при переподключении).
+    for (final k in [VpnStateKind.failed, VpnStateKind.reconnecting]) {
+      final held = vpnStatus(k)
+        ..hold = VpnHold(reason: killSwitchHoldReason, mode: 'blocked');
+      expect(blockingLine(ru, held), (
+        'Интернет закрыт, пока VPN не подключится снова. Нажмите «Отключить», чтобы снять блокировку.',
+        true,
+      ));
+    }
     expect(blockingLine(ru, st(VpnStateKind.failed, b(apps: 5))), (
       'Tayra блокирует 5 приложений',
       false,

@@ -247,11 +247,14 @@ class _AccountScreenState extends State<AccountScreen> {
                           onPressed: _unlinkGoogle,
                           child: Text(l.actionUnlinkGoogle),
                         )
-                      : TextButton(
+                      // Привязка Google ждёт ответа ссылкой App Link: на Windows её нет (docs/08, «Вход на Windows»).
+                      : s.platform.features.appLinks
+                      ? TextButton(
                           key: const Key('link-google'),
                           onPressed: _linkGoogle,
                           child: Text(l.actionLinkGoogle),
-                        ),
+                        )
+                      : null,
                 ),
             ],
             if (st != null) ...[

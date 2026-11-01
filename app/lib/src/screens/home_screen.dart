@@ -12,6 +12,7 @@ import '../reports/block_report_intake.dart';
 import '../settings/local_settings.dart';
 import '../vpn/vpn_controller.dart';
 import '../widgets/common.dart';
+import '../widgets/other_owner_card.dart';
 import 'always_on_dialog.dart';
 import 'places_screen.dart';
 import 'protocol_sheet.dart';
@@ -124,6 +125,17 @@ class _HomeScreenState extends State<HomeScreen> {
       );
     } finally {
       if (!active && mounted) setState(() => _preparing = false);
+    }
+  }
+
+  /// «Отключить», пока kill switch держит без туннеля: служба снимает фильтры (docs/08, «Kill switch»).
+  Future<void> _disconnectHold() async {
+    final l = AppLocalizations.of(context);
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await s.vpn.disconnect();
+    } on VpnCommandError catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text(vpnErrorText(l, e.code))));
     }
   }
 
@@ -301,9 +313,12 @@ class _HomeScreenState extends State<HomeScreen> {
         ],
       ),
       body: ListenableBuilder(
-        listenable: Listenable.merge([a, s.vpn, s.route]),
+        listenable: Listenable.merge([a, s.vpn, s.vpn.owner, s.route]),
         builder: (context, _) {
           final status = s.vpn.value;
+          // Windows: VPN этого компьютера настроил другой пользователь Windows — ему и управлять (docs/08, «Владелец
+          // устройства и другие пользователи Windows»); здесь — только состояние.
+          final otherOwner = s.vpn.owner.value == VpnOwner.other;
           final active =
               status.state != VpnStateKind.disconnected &&
               status.state != VpnStateKind.failed;
@@ -347,6 +362,9 @@ class _HomeScreenState extends State<HomeScreen> {
                     onAction: _rescue,
                   ),
                 ApiRouteNote(services: s),
+                // Другой пользователь Windows настроил VPN: пояснение, а когда kill switch держит без туннеля — ещё и
+                // «Отключить» (решение 01.11.2026, other_owner_card.dart).
+                if (otherOwner) OtherOwnerCard(services: s),
                 if (a.vpnBlocked)
                   NoticeCard(
                     key: const Key('suspended'),
@@ -433,7 +451,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       style: FilledButton.styleFrom(
                         shape: const CircleBorder(),
                       ),
-                      onPressed: preparing || noAccess
+                      onPressed: preparing || noAccess || otherOwner
                           ? null
                           : () => _toggle(status),
                       child: preparing
@@ -513,6 +531,18 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                 // Время подключения обновляется раз в секунду только в своём виджете, а не всем экраном.
                 if (since != null) ElapsedTime(sinceMillis: since),
+                // Windows: kill switch держит без туннеля после отказа (состояние failed, кнопка выше — «Подключить»):
+                // «Отключить» снимает блокировку — строка «Нажмите «Отключить»» ниже ведёт сюда.
+                if (!active &&
+                    !otherOwner &&
+                    status.hold?.reason == killSwitchHoldReason)
+                  Center(
+                    child: OutlinedButton(
+                      key: const Key('vpn-hold-disconnect'),
+                      onPressed: preparing ? null : _disconnectHold,
+                      child: Text(l.vpnDisconnect),
+                    ),
+                  ),
                 if (blockingLine(l, status) case final block?)
                   Padding(
                     padding: const EdgeInsets.only(top: 4),
@@ -527,16 +557,18 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ),
                   ),
-                if (appsLine(l, a.feed) case final apps?)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: Text(
-                      apps,
-                      key: const Key('vpn-apps'),
-                      textAlign: TextAlign.center,
-                      style: Theme.of(context).textTheme.bodySmall,
+                // Правила приложений ленты — пакеты Android: на Windows не действуют, строки нет.
+                if (s.platform.features.perAppRules)
+                  if (appsLine(l, a.feed) case final apps?)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        apps,
+                        key: const Key('vpn-apps'),
+                        textAlign: TextAlign.center,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
                     ),
-                  ),
                 const SizedBox(height: 8),
                 Center(
                   child: TextButton.icon(
@@ -612,13 +644,16 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ),
                 ],
-                Center(
-                  child: TextButton(
-                    key: const Key('open-switch-log'),
-                    onPressed: () => _push(() => SwitchLogScreen(services: s)),
-                    child: Text(l.switchLogTitle),
+                // Журнал переключений ведёт «Авто» службы Android; у службы Windows его пока нет (docs/08).
+                if (s.platform.features.switchLog)
+                  Center(
+                    child: TextButton(
+                      key: const Key('open-switch-log'),
+                      onPressed: () =>
+                          _push(() => SwitchLogScreen(services: s)),
+                      child: Text(l.switchLogTitle),
+                    ),
                   ),
-                ),
                 if (!status.serviceBound) ...[
                   const SizedBox(height: 16),
                   Text(
@@ -761,6 +796,11 @@ String? appsLine(AppLocalizations l, NativeConfig? feed) {
 /// switch: …» или почему блокировка не действует (код — docs/05-errors.md). Второе значение — это отказ (цвет ошибки).
 /// VPN подключается или подключён — null: блокируемых тогда отклоняет туннель.
 (String, bool)? blockingLine(AppLocalizations l, VpnStatus status) {
+  // Windows: kill switch службы держит без туннеля (VPN упал после подключения или служба перезапустилась) — интернет
+  // закрыт до подключения или «Отключить» (docs/08, «Kill switch»). На Android такой причины удержания нет.
+  if (status.hold?.reason == killSwitchHoldReason) {
+    return (l.homeKillSwitchHolding, true);
+  }
   final b = status.blocking;
   final idle =
       status.state == VpnStateKind.disconnected ||

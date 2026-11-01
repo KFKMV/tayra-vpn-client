@@ -35,6 +35,8 @@ type Config struct {
 	LogKeep int
 	// HelloTimeout — сколько ждать hello после подключения к каналу.
 	HelloTimeout time.Duration
+	// TunnelDNS — резолвер DNS через туннель (решение Д8, как у службы Android).
+	TunnelDNS string
 }
 
 // Значения по умолчанию (docs/07-configuration.md, «Служба Windows»):
@@ -45,16 +47,21 @@ const (
 	DefaultLogMaxBytes  = 1 << 20
 	DefaultLogKeep      = 3
 	DefaultHelloTimeout = 5 * time.Second
+	// DefaultTunnelDNS — DoH Cloudflare по IP (решение Д8; то же значение у службы Android, docs/07).
+	DefaultTunnelDNS = "https://1.1.1.1/dns-query"
 )
 
 // Defaults — параметры с папкой данных dataDir и интерфейсом рядом с исполняемым файлом службы exe.
 func Defaults(dataDir, exe string, console bool) Config {
 	return Config{DataDir: dataDir, Console: console, ClientImage: filepath.Join(filepath.Dir(exe), ClientImageName),
-		LogMaxBytes: DefaultLogMaxBytes, LogKeep: DefaultLogKeep, HelloTimeout: DefaultHelloTimeout}
+		LogMaxBytes: DefaultLogMaxBytes, LogKeep: DefaultLogKeep, HelloTimeout: DefaultHelloTimeout, TunnelDNS: DefaultTunnelDNS}
 }
 
 // StateDir — секреты службы под DPAPI (state\).
 func (c Config) StateDir() string { return filepath.Join(c.DataDir, "state") }
+
+// CacheDir — кэш sing-box (cache\; файл удаляется при каждом запуске туннеля).
+func (c Config) CacheDir() string { return filepath.Join(c.DataDir, "cache") }
 
 // LogDir — журнал службы (log\).
 func (c Config) LogDir() string { return filepath.Join(c.DataDir, "log") }
@@ -64,9 +71,18 @@ func (c Config) LogLines() []string {
 	return []string{
 		fmt.Sprintf("service %s build %s, ipc protocol %d, console %t", ServiceName, Build, ProtocolVersion, c.Console),
 		fmt.Sprintf("data dir %s (state %s, log %s)", c.DataDir, c.StateDir(), c.LogDir()),
-		fmt.Sprintf("log: %d bytes per file, %d old files kept", c.LogMaxBytes, c.LogKeep),
+		fmt.Sprintf("log: %d bytes per file, %d old files kept; log_retention_days from the app (log.retention), choices %v, "+
+			"default %d (memory only, up to %d bytes of this run)", c.LogMaxBytes, c.LogKeep, LogRetentionChoices,
+			DefaultLogRetentionDays, LogMemoryBytes),
 		fmt.Sprintf("ipc pipes %s and %s, hello within %s, frame limit %d bytes", CmdPipe, EventsPipe, c.HelloTimeout, MaxFrame),
-		fmt.Sprintf("ipc client accepted: %s, interactive session, the session user, identification level", c.ClientImage),
+		fmt.Sprintf("ipc client accepted: %s, interactive session, the session user, identification level; "+
+			"admin tool: tayra-service.exe of this folder, elevated", c.ClientImage),
+		// Владелец устройства (owner.go): решение «одно устройство на компьютер, один владелец-пользователь».
+		"ipc access: the windows user who passed the device (device.set) controls the vpn; other users: hello and status " +
+			"only (vpn_not_owner), and disconnect while the kill switch holds without a tunnel (logged); the admin tool: " +
+			"everything, logged; logoff and user switching keep the vpn running",
+		fmt.Sprintf("tunnel: wintun adapter %q, auto_route, strict_route off (kill switch: own wfp layer), dns %s, cache %s",
+			"Tayra", c.TunnelDNS, c.CacheDir()),
 		// Подписи ещё нет (OV-сертификат ТОО «Tayra Digital» не выпущен): издатель клиента не проверяется, и это
 		// написано в журнале при каждом запуске (docs/08-windows-architecture.md, «Подпись»).
 		"unsigned build: publisher not checked",

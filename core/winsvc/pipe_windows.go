@@ -36,8 +36,7 @@ const maxConns = 16
 type Pipes struct {
 	srv    *Server
 	log    engine.Logger
-	verify func(ClientIdentity) error
-	status func() any
+	verify func(ClientIdentity) (Caller, error)
 
 	cancel context.CancelFunc
 	ls     []net.Listener
@@ -47,15 +46,15 @@ type Pipes struct {
 // ListenPipes — создать каналы и начать приём. Канал уже есть (служба уже работает или его занял чужой процесс) —
 // ошибка: namedpipe создаёт первый экземпляр с FILE_CREATE (то же, что FILE_FLAG_FIRST_PIPE_INSTANCE), так чужой
 // процесс не подменит канал службы, созданный раньше неё. Удалённые клиенты отклоняются (FILE_PIPE_REJECT_REMOTE_CLIENTS
-// — флаг namedpipe для каждого экземпляра). verify — проверка клиента (ClientPolicy.Check у службы).
-func ListenPipes(srv *Server, names PipeNames, log engine.Logger, verify func(ClientIdentity) error, status func() any) (*Pipes, error) {
+// — флаг namedpipe для каждого экземпляра). verify — проверка клиента и кто он (ClientPolicy.Accept у службы).
+func ListenPipes(srv *Server, names PipeNames, log engine.Logger, verify func(ClientIdentity) (Caller, error)) (*Pipes, error) {
 	sd, err := windows.SecurityDescriptorFromString(PipeSDDL)
 	if err != nil {
 		return nil, fmt.Errorf("pipe security descriptor: %w", err)
 	}
 	cfg := namedpipe.ListenConfig{SecurityDescriptor: sd, InputBufferSize: 64 << 10, OutputBufferSize: 64 << 10}
 	ctx, cancel := context.WithCancel(context.Background())
-	p := &Pipes{srv: srv, log: log, verify: verify, status: status, cancel: cancel}
+	p := &Pipes{srv: srv, log: log, verify: verify, cancel: cancel}
 	for _, name := range []string{names.Cmd, names.Events} {
 		l, err := cfg.Listen(name)
 		if err != nil {
@@ -66,9 +65,7 @@ func ListenPipes(srv *Server, names PipeNames, log engine.Logger, verify func(Cl
 	}
 	p.wg.Add(2)
 	go p.accept(ctx, p.ls[0], "cmd", func(ctx context.Context, c Conn, v VerifyFunc) error { return srv.ServeCmd(ctx, c, v) })
-	go p.accept(ctx, p.ls[1], "events", func(ctx context.Context, c Conn, v VerifyFunc) error {
-		return srv.ServeEvents(ctx, c, v, p.status)
-	})
+	go p.accept(ctx, p.ls[1], "events", func(ctx context.Context, c Conn, v VerifyFunc) error { return srv.ServeEvents(ctx, c, v) })
 	return p, nil
 }
 
@@ -117,10 +114,10 @@ func (p *Pipes) accept(ctx context.Context, l net.Listener, which string, serve 
 				}
 				return
 			}
-			verify := func() error {
+			verify := func() (Caller, error) {
 				id, err := clientIdentity(hc.Handle())
 				if err != nil {
-					return err
+					return Caller{}, err
 				}
 				return p.verify(id)
 			}

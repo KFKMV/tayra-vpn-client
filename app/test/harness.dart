@@ -164,6 +164,10 @@ class FakePanel {
 
 /// Платформа-заглушка: что открыто, чем поделились; ссылки App Link подаёт тест.
 class FakePlatform implements PlatformBridge {
+  /// Что есть у платформы: по умолчанию — Android; тесты Windows ставят [PlatformFeatures.windows].
+  @override
+  PlatformFeatures features = PlatformFeatures.android;
+
   /// Установленные приложения: обычное, обновлённое системное (как обычное), системное и без значка.
   List<InstalledApp> apps = [
     InstalledApp(

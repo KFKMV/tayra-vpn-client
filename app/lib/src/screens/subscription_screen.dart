@@ -13,7 +13,8 @@ import 'devices_screen.dart';
 /// Подписка и оплата (VPN-system docs/11, «Оплата из APK — через кабинет»): состояние, «действует до», оплаченные
 /// периоды, устройства N из M, «автоматических списаний нет»; тарифы — только показ. «Оплатить» — одноразовая ссылка
 /// входа в кабинет (`POST /v1/me/handoff`, `next=/checkout?plan_id=N&from=app`) в TWA (запасной путь — Custom Tab,
-/// openCabinet); после оплаты кабинет возвращает в приложение по App Link `/app-return/payment` (app.dart).
+/// openCabinet); после оплаты кабинет возвращает в приложение по App Link `/app-return/payment` (app.dart). Без App
+/// Links (Windows) подписка перечитывается, когда окно приложения снова в фокусе ([AppLifecycleState.resumed]).
 ///
 /// Цены — в одной валюте: правила «валюта по языку или стране» у API нет (`GET /v1/plans` отдаёт все цены тарифа),
 /// поэтому показывается валюта по умолчанию кабинета и сайта — [defaultCurrency]; у тарифа нет цены в ней — первая
@@ -31,7 +32,8 @@ class SubscriptionScreen extends StatefulWidget {
   State<SubscriptionScreen> createState() => _SubscriptionScreenState();
 }
 
-class _SubscriptionScreenState extends State<SubscriptionScreen> {
+class _SubscriptionScreenState extends State<SubscriptionScreen>
+    with WidgetsBindingObserver {
   List<Plan>? _plans;
   String? _plansError;
   String? _error;
@@ -45,7 +47,26 @@ class _SubscriptionScreenState extends State<SubscriptionScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_load()));
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  /// Вернулись в окно приложения (Windows: из браузера после оплаты — ссылки App Link обратно нет): подписка заново.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed || s.platform.features.appLinks) {
+      return;
+    }
+    s.log.info(
+      'subscription: back in the app window (no app links on ${s.platform.features.name}): reading the subscription again',
+    );
+    unawaited(_load());
   }
 
   Future<void> _load() async {

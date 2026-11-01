@@ -83,8 +83,11 @@ func registries(ctx context.Context) context.Context {
 // StartOptions — запуск sing-box.
 type StartOptions struct {
 	Spec Spec
-	// TunFD — дескриптор TUN службы (VpnService.Builder.establish); sing-box работает с его копией.
-	TunFD     int
+	// TunFD — дескриптор TUN службы (VpnService.Builder.establish); sing-box работает с его копией. На Windows — 0:
+	// TUN создаёт sing-box (Spec.SystemTun).
+	TunFD int
+	// Network — сеть телефона под туннелем (Android). На Windows — пустая: сеть по умолчанию sing-box находит сам
+	// (монитор маршрутов sing-tun), а сокеты привязывает Protector службы.
 	Network   NetworkInterface
 	Protector engine.Protector
 	Log       engine.Logger
@@ -103,10 +106,9 @@ func Start(ctx context.Context, o StartOptions) (*Box, error) {
 	if o.Protector == nil || o.Log == nil {
 		return nil, coreerr.New(coreerr.TunnelOptionsInvalid, "sing-box start without a protector or a logger")
 	}
-	if err := o.Network.valid(); err != nil {
-		return nil, err
-	}
-	if err := checkTun(o.TunFD); err != nil {
+	// TUN и сеть под туннелем — по платформе: Android — дескриптор службы и сеть телефона от неё, Windows — TUN и сеть
+	// находит сам sing-box (platform_tunfd.go, platform_windows.go).
+	if err := checkPlatform(o); err != nil {
 		return nil, err
 	}
 	if len(o.Spec.Blocked) > 0 && o.Owner == nil {
@@ -234,8 +236,12 @@ func (b *Box) Dial(ctx context.Context, tag, address string) (net.Conn, error) {
 	return o.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddr(address))
 }
 
-// SetNetwork — новая сеть телефона (Ф1-1): sing-box сбрасывает соединения.
+// SetNetwork — новая сеть телефона (Ф1-1): sing-box сбрасывает соединения. На Windows смену сети sing-box видит сам
+// (монитор маршрутов), вызов — ошибка (platform_windows.go).
 func (b *Box) SetNetwork(n NetworkInterface) error {
+	if err := checkSetNetwork(); err != nil {
+		return err
+	}
 	if err := n.valid(); err != nil {
 		return err
 	}

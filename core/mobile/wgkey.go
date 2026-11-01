@@ -2,44 +2,13 @@
 
 package mobile
 
-import (
-	"crypto/rand"
-	"encoding/base64"
+import "github.com/kfkmv/android-vpn-client/core/wgkey"
 
-	"golang.org/x/crypto/curve25519"
+// Ключ WireGuard/AmneziaWG устройства — core/wgkey (общий со службой Windows); здесь — поверхность gomobile.
 
-	"github.com/kfkmv/android-vpn-client/core/coreerr"
-)
+// NewWGPrivateKey — новый приватный ключ X25519 в base64 (wgkey.NewPrivate). Нет случайных байт — wg_private_key_invalid.
+func NewWGPrivateKey() (string, error) { return wgkey.NewPrivate() }
 
-// Ключ WireGuard/AmneziaWG устройства (VPN-system docs/04, «Ключ WireGuard приложения»): пару создаёт само
-// приложение, приватный ключ не покидает телефон (хранилище службы :vpn, зашифрованное ключом Keystore), панели —
-// только открытый (PUT /v1/devices/{id}/wg-key). Формат — base64 от 32 байт, как у `wg genkey` и `wg pubkey`.
-
-// NewWGPrivateKey — новый приватный ключ X25519 (Curve25519) в base64. Байты — из crypto/rand, ключ «зажат» по
-// RFC 7748 (как `wg genkey`). Нет случайных байт — wg_private_key_invalid.
-func NewWGPrivateKey() (string, error) {
-	var k [curve25519.ScalarSize]byte
-	if _, err := rand.Read(k[:]); err != nil {
-		return "", coreerr.Wrap(coreerr.WGKeyInvalid, err, "generate a wireguard private key")
-	}
-	k[0] &= 248
-	k[31] = (k[31] & 127) | 64
-	return base64.StdEncoding.EncodeToString(k[:]), nil
-}
-
-// WGPublicKey — открытый ключ к приватному priv (оба в base64). priv не base64 от 32 байт — wg_private_key_invalid
+// WGPublicKey — открытый ключ к приватному priv (wgkey.Public). priv не base64 от 32 байт — wg_private_key_invalid
 // (текст без самого ключа).
-func WGPublicKey(priv string) (string, error) {
-	k, err := base64.StdEncoding.DecodeString(priv)
-	if err != nil {
-		return "", coreerr.New(coreerr.WGKeyInvalid, "wireguard private key is not base64")
-	}
-	if len(k) != curve25519.ScalarSize {
-		return "", coreerr.New(coreerr.WGKeyInvalid, "wireguard private key has %d bytes, want %d", len(k), curve25519.ScalarSize)
-	}
-	pub, err := curve25519.X25519(k, curve25519.Basepoint)
-	if err != nil {
-		return "", coreerr.Wrap(coreerr.WGKeyInvalid, err, "derive the wireguard public key")
-	}
-	return base64.StdEncoding.EncodeToString(pub), nil
-}
+func WGPublicKey(priv string) (string, error) { return wgkey.Public(priv) }

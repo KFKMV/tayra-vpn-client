@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -5,9 +6,13 @@ import 'dart:typed_data';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tayra_vpn/src/log.dart';
+import 'package:tayra_vpn/src/platform/platform.dart';
+import 'package:tayra_vpn/src/platform/windows/country_names.dart';
+import 'package:tayra_vpn/src/platform/windows/windows_platform.dart';
 import 'package:tayra_vpn/src/platform/windows/ipc.dart';
 import 'package:tayra_vpn/src/platform/windows/pipe_vpn_bridge.dart';
 import 'package:tayra_vpn/src/platform/windows/win32_pipe.dart';
+import 'package:tayra_vpn/src/settings/local_settings.dart';
 import 'package:tayra_vpn/src/vpn/vpn_controller.dart';
 
 /// Канал службы Windows (docs/08-windows-architecture.md, «Канал»): протокол сверяется со схемой
@@ -25,20 +30,47 @@ Map<String, Object?> _def(String name) =>
 List<String> _enum(String name) =>
     [for (final x in _def(name)['enum'] as List<Object?>) '$x']..sort();
 
-/// Заглушка транспорта: ответы по методу или отказ.
+/// Значения поля [field] объекта схемы [def] (enum).
+List<String> _enumOf(String def, String field) => [
+  for (final x
+      in ((_def(def)['properties'] as Map<String, Object?>)[field]
+              as Map<String, Object?>)['enum']
+          as List<Object?>)
+    '$x',
+];
+
+/// Заглушка транспорта: ответы по методу или отказ; события — из [eventStreams] по очереди подключений.
 class _FakeTransport implements PipeTransport {
-  _FakeTransport(this.results, {this.error});
+  _FakeTransport(this.results, {this.error, this.eventStreams = const []});
 
   final Map<String, Object?> results;
   final IpcError? error;
+  final List<Stream<Map<String, Object?>>> eventStreams;
   final calls = <String>[];
+  final params = <String, Map<String, Object?>?>{};
+  var _subscriptions = 0;
+
+  @override
+  Stream<Map<String, Object?>> events() {
+    final i = _subscriptions++;
+    if (i < eventStreams.length) return eventStreams[i];
+    return Stream.error(
+      IpcError('vpn_service_unavailable', 'no more test streams'),
+    );
+  }
+
+  /// Срок, с которым вызван метод (null — обычный).
+  final timeouts = <String, Duration?>{};
 
   @override
   Future<PipeCallResult> call(
     String method,
-    Map<String, Object?>? params,
-  ) async {
+    Map<String, Object?>? params, {
+    Duration? timeout,
+  }) async {
     calls.add(method);
+    this.params[method] = params;
+    timeouts[method] = timeout;
     if (error != null) throw error!;
     return PipeCallResult({
       'protocol': 1,
@@ -49,8 +81,20 @@ class _FakeTransport implements PipeTransport {
   }
 }
 
-final _status = {
+final _status = <String, Object?>{
   'state': 'disconnected',
+  'error_code': null,
+  'connect_step': null,
+  'current': null,
+  'connected_since_ms': null,
+  'kill_switch': 'off',
+  'kill_switch_reason': null,
+  'feed_source': false,
+  'owner': 'none',
+  'variants': <Object?>[],
+  'place_pinned': false,
+  'protocol_pinned': false,
+  'feed_rev': 0,
   'core': '0.2.0',
   'build': '0.1.20+21',
   'protocol': 1,
@@ -186,16 +230,9 @@ void main() {
     final t = _FakeTransport({'status': _status});
     final b = PipeVpnBridge(log: AppLog(), transport: t);
     final commands = <String, Future<Object?> Function()>{
-      'connect': b.connect,
-      'disconnect': b.disconnect,
-      'feedState': b.feedState,
-      'refreshFeed': b.refreshFeed,
-      'clearFeedSource': b.clearFeedSource,
       'probeAll': b.probeAll,
       'revert': b.revert,
       'switchLog': b.switchLog,
-      'serviceLog': () => b.serviceLog(7),
-      'wgPublicKey': () => b.wgPublicKey(false),
       'blockReports': b.blockReports,
       'ackBlockReports': () => b.ackBlockReports(const []),
       'leakProtection': b.leakProtection,
@@ -252,29 +289,469 @@ void main() {
   });
 
   test(
-    'controller on windows: connect is refused with not_supported_on_windows',
+    'bridge: connect, disconnect, device and wg key go to the service',
     () async {
-      final c = VpnController(
-        PipeVpnBridge(
-          log: AppLog(),
-          transport: _FakeTransport({'status': _status}),
+      final t = _FakeTransport({
+        'connect': <String, Object?>{},
+        'disconnect': <String, Object?>{},
+        'device.set': <String, Object?>{},
+        'device.clear': <String, Object?>{},
+        'wg.key': {'public_key': 'cHViLWtleQ=='},
+      });
+      final log = AppLog();
+      final b = PipeVpnBridge(log: log, transport: t);
+      await b.connect();
+      await b.disconnect();
+      await b.setFeedSource(
+        FeedSource(
+          configUrl: 'https://panel.example/sub/secret/native',
+          deviceId: 7,
+          subEndpoints: const ['https://sub2.example'],
+          userAgent: 'TayraWindows/0.9.0',
+          timeoutSeconds: 20,
+          primaryRetryMinutes: 10,
         ),
-        AppLog(),
+      );
+      await b.clearFeedSource();
+      expect(await b.wgPublicKey(true), 'cHViLWtleQ==');
+      expect(t.calls, [
+        'connect',
+        'disconnect',
+        'device.set',
+        'device.clear',
+        'wg.key',
+      ]);
+      expect(t.params['device.set'], {
+        'feed_url': 'https://panel.example/sub/secret/native',
+      });
+      expect(t.params['wg.key'], {'rotate': true});
+      // Адрес ленты — секрет: в журнал не попадает; что резервные адреса не используются — сказано.
+      final text = [for (final e in log.entries) e.message].join('\n');
+      expect(text, isNot(contains('secret')));
+      expect(text, contains('1 reserve subscription address(es) are not used'));
+    },
+  );
+
+  test('status from the service: states, failure action, variants, kill switch holding', () {
+    final s = vpnStatusFromService({
+      ..._status,
+      'state': 'failed',
+      'error_code': 'place_not_responding',
+      'kill_switch': 'holding',
+      'kill_switch_reason': 'connection_lost',
+      'place_pinned': true,
+      'variants': [
+        {
+          'key': 'de-1/trojan-ws',
+          'country': 'DE',
+          'city': 'Nuremberg',
+          'profile': 'trojan',
+          'profile_label': 'Trojan',
+          'choice_place': true,
+          'choice_protocol': true,
+          'status': '',
+        },
+      ],
+    });
+    expect(s.state, VpnStateKind.failed);
+    expect(s.errorCode, 'place_not_responding');
+    expect(s.action, ManualAction.pickPlaceAuto);
+    expect(s.hold?.reason, killSwitchHoldReason);
+    expect(s.hold?.mode, 'blocked');
+    expect(s.placePinned, isTrue);
+    expect(s.variants.single.node, 'de-1');
+    final c = vpnStatusFromService({
+      ..._status,
+      'state': 'connected',
+      'current': 'de-1/trojan-ws',
+      'connected_since_ms': 1700000000000,
+      'kill_switch': 'on',
+    });
+    expect(c.state, VpnStateKind.connected);
+    expect(c.errorCode, isNull);
+    expect(c.current, 'de-1/trojan-ws');
+    expect(c.connectedSinceMillis, 1700000000000);
+    expect(c.hold, isNull);
+    for (final st in _enumOf('status', 'state')) {
+      expect(
+        () => vpnStatusFromService({..._status, 'state': st}),
+        returnsNormally,
+      );
+    }
+  });
+
+  test('controller on windows: status by events, connect through the service, reconnect after a break', () async {
+    final first = StreamController<Map<String, Object?>>();
+    final second = StreamController<Map<String, Object?>>();
+    final t = _FakeTransport(
+      {'status': _status, 'connect': <String, Object?>{}},
+      eventStreams: [first.stream, second.stream],
+    );
+    final log = AppLog();
+    final c = VpnController(
+      PipeVpnBridge(log: log, transport: t, eventsRetry: Duration.zero),
+      log,
+    );
+    addTearDown(c.dispose);
+    await c.start();
+    await c.connect();
+    expect(t.calls, contains('connect'));
+    first.add({
+      'event': 'status',
+      'data': {..._status, 'state': 'connecting', 'connect_step': 'feed'},
+    });
+    await pumpEventQueue();
+    expect(c.value.state, VpnStateKind.connecting);
+    expect(c.value.connectStep, 'feed');
+    // Служба закрыла канал: «служба недоступна», затем новое подключение и текущее состояние.
+    await first.close();
+    await pumpEventQueue();
+    second.add({
+      'event': 'status',
+      'data': {
+        ..._status,
+        'state': 'connected',
+        'current': 'de-1/trojan-ws',
+        'kill_switch': 'on',
+      },
+    });
+    await pumpEventQueue();
+    expect(c.value.state, VpnStateKind.connected);
+    expect(c.value.serviceBound, isTrue);
+    expect(
+      [for (final e in log.entries) e.message],
+      contains(
+        startsWith(
+          'vpn service events are not available (vpn_service_unavailable, 1 time(s))',
+        ),
+      ),
+    );
+    await second.close();
+  });
+
+  test('W2 results match contract/ipc: device id, feed and log', () {
+    Set<String> props(String def) =>
+        (_def(def)['properties'] as Map<String, Object?>).keys.toSet();
+    expect(props('deviceIdResult'), {'device_id', 'model'});
+    expect(props('feedResult'), {
+      'body',
+      'etag',
+      'fetched_at_ms',
+      'from_cache',
+      'error_code',
+    });
+    expect(props('logResult'), {'lines'});
+    expect(_enumOf('status', 'owner')..sort(), ['none', 'other', 'self']);
+    for (final o in _enumOf('status', 'owner')) {
+      expect(() => vpnOwnerFromService(o), returnsNormally);
+    }
+    expect(
+      () => vpnOwnerFromService('admin'),
+      throwsA(
+        isA<PlatformException>().having(
+          (e) => e.code,
+          'code',
+          'ipc_frame_invalid',
+        ),
+      ),
+    );
+  });
+
+  test('bridge: log retention goes to the service (log.retention), again when this user becomes the owner', () async {
+    final events = StreamController<Map<String, Object?>>();
+    final t = _FakeTransport(
+      {
+        'log.retention': {'days': 7, 'changed': true},
+      },
+      eventStreams: [events.stream],
+    );
+    final log = AppLog();
+    final b = PipeVpnBridge(log: log, transport: t);
+    final settings = ServiceSettings(
+      checksWhileAsleep: false,
+      logRetentionDays: 7,
+      blockNotice: false,
+      blockChecks: true,
+      alwaysOnPause: true,
+      connectOnBoot: false,
+    );
+    await b.setServiceSettings(settings);
+    expect(t.params['log.retention'], {'days': 7});
+    final text = [for (final e in log.entries) e.message].join('\n');
+    expect(text, contains('do not apply to the windows service'));
+    expect(text, contains('vpn service log keeps lines for 7 day(s)'));
+    // Другой пользователь Windows — владелец: срок не отправляется.
+    final sub = b.statusEvents().listen((_) {});
+    events.add({
+      'event': 'status',
+      'data': {..._status, 'owner': 'other'},
+    });
+    await pumpEventQueue();
+    t.calls.clear();
+    await b.setServiceSettings(settings);
+    expect(t.calls, isNot(contains('log.retention')));
+    // Этот пользователь стал владельцем (вход) — срок уходит службе снова.
+    events.add({
+      'event': 'status',
+      'data': {..._status, 'owner': 'self'},
+    });
+    await pumpEventQueue();
+    expect(t.calls, contains('log.retention'));
+    unawaited(sub.cancel());
+    // Ответ не той формы — ipc_frame_invalid.
+    final bad = PipeVpnBridge(
+      log: AppLog(),
+      transport: _FakeTransport({
+        'log.retention': {'days': '7'},
+      }),
+    );
+    await expectLater(
+      bad.setServiceSettings(settings),
+      throwsA(
+        isA<PlatformException>().having(
+          (e) => e.code,
+          'code',
+          'ipc_frame_invalid',
+        ),
+      ),
+    );
+  });
+
+  test('bridge: the start feed signed by the panel goes to the service as is (feed.start)', () async {
+    final feed = utf8.encode('{"schema_version":1,"note":"Алматы \\u003c"}');
+    final t = _FakeTransport({
+      'feed.start': {
+        'body': base64.encode(feed),
+        'fetched_at_ms': 1700000000000,
+        'from_cache': false,
+      },
+    });
+    final b = PipeVpnBridge(log: AppLog(), transport: t);
+    final st = await b.handStartFeed(
+      Uint8List.fromList(feed),
+      expires: 1793000000,
+      signature: 'c2ln',
+    );
+    expect(st.body, feed);
+    expect(t.params['feed.start'], {
+      'feed': base64.encode(feed),
+      'expires': 1793000000,
+      'sig': 'c2ln',
+    });
+    expect(
+      (_def('feedStartParams')['properties'] as Map<String, Object?>).keys
+          .toSet(),
+      t.params['feed.start']!.keys.toSet(),
+    );
+    expect(
+      (_def('logRetentionParams')['properties'] as Map<String, Object?>).keys
+          .toSet(),
+      {'days'},
+    );
+    // Варианты срока у службы — те же, что у локальной настройки (local_settings.dart).
+    expect(
+      _enumOf('logRetentionParams', 'days').toSet(),
+      localSettingSpecs
+          .firstWhere((x) => x.key == logRetentionDaysKey)
+          .options
+          .toSet(),
+    );
+  });
+
+  test('bridge: feed for the screens, service log and device id come from the service', () async {
+    final feed = utf8.encode('{"schema":"native-v1"}');
+    final t = _FakeTransport({
+      'feed.refresh': {
+        'body': base64.encode(feed),
+        'etag': '"e1"',
+        'fetched_at_ms': 1700000000000,
+        'from_cache': false,
+      },
+      'feed.state': {
+        'body': base64.encode(feed),
+        'etag': '"e1"',
+        'from_cache': true,
+        'error_code': 'http_503',
+      },
+      'log.read': {
+        'lines': ['2026-11-01T10:00:00.000Z info  service started'],
+      },
+      'device.id': {
+        'device_id': 'win-0123456789abcdef0123456789abcdef',
+        'model': 'LENOVO 20XW',
+      },
+    });
+    final log = AppLog();
+    final b = PipeVpnBridge(log: log, transport: t);
+    final r = await b.refreshFeed();
+    expect(r.body, feed);
+    expect(r.etag, '"e1"');
+    expect(r.fetchedAtMillis, 1700000000000);
+    expect(r.fromCache, isFalse);
+    expect(r.errorCode, isNull);
+    expect(r.viaReserve, isFalse);
+    // Служба ждёт панель до 20 с: у вызова свой срок, больше обычного.
+    expect(t.timeouts['feed.refresh'], PipeVpnBridge.feedRefreshTimeout);
+    final st = await b.feedState();
+    expect(st.fromCache, isTrue);
+    expect(st.errorCode, 'http_503');
+    expect(await b.serviceLog(0), [
+      '2026-11-01T10:00:00.000Z info  service started',
+    ]);
+    expect([
+      for (final e in log.entries) e.message,
+    ], contains(contains('the service applies log_retention_days itself')));
+    final id = await b.deviceIdentity();
+    expect(id.deviceId, 'win-0123456789abcdef0123456789abcdef');
+    expect(id.model, 'LENOVO 20XW');
+    // Ответ не той формы — ipc_frame_invalid.
+    final bad = PipeVpnBridge(
+      log: AppLog(),
+      transport: _FakeTransport({
+        'feed.state': {'body': 7, 'from_cache': false},
+        'device.id': {'device_id': ''},
+      }),
+    );
+    for (final f in [bad.feedState, bad.deviceIdentity]) {
+      await expectLater(
+        f(),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'ipc_frame_invalid',
+          ),
+        ),
+      );
+    }
+  });
+
+  test(
+    'controller on windows: device owner and a new feed by feed_rev',
+    () async {
+      final events = StreamController<Map<String, Object?>>();
+      final feed = utf8.encode('{"schema":"native-v1"}');
+      final t = _FakeTransport(
+        {
+          'status': {..._status, 'owner': 'self', 'feed_rev': 1},
+          'feed.state': {
+            'body': base64.encode(feed),
+            'etag': '"e2"',
+            'from_cache': false,
+          },
+        },
+        eventStreams: [events.stream],
+      );
+      final log = AppLog();
+      final c = VpnController(
+        PipeVpnBridge(log: log, transport: t, eventsRetry: Duration.zero),
+        log,
       );
       addTearDown(c.dispose);
+      await c.start();
+      expect(c.owner.value, VpnOwner.self);
+      expect(c.feed.value.etag, '"e2"');
+      t.calls.clear();
+      // Тот же номер ленты — не перечитывается; новый — перечитывается и приходит экранам.
+      events.add({
+        'event': 'status',
+        'data': {..._status, 'owner': 'self', 'feed_rev': 1},
+      });
+      await pumpEventQueue();
+      expect(t.calls, isEmpty);
+      events.add({
+        'event': 'status',
+        'data': {..._status, 'owner': 'self', 'feed_rev': 2},
+      });
+      await pumpEventQueue();
+      expect(t.calls, ['feed.state']);
+      expect(c.feed.value.body, feed);
+      // Другой пользователь Windows настроил VPN: владелец — other, ленту он не получает.
+      events.add({
+        'event': 'status',
+        'data': {..._status, 'owner': 'other', 'feed_rev': 3},
+      });
+      await pumpEventQueue();
+      expect(c.owner.value, VpnOwner.other);
+      expect(t.calls, ['feed.state']);
+      // Канал событий оборвался — владелец снова неизвестен.
+      await events.close();
+      await pumpEventQueue();
+      expect(c.owner.value, VpnOwner.unknown);
+    },
+  );
+
+  test('windows platform: device identity from the service, android screens refused with a code', () async {
+    final log = AppLog();
+    final ok = WindowsPlatform(
+      log,
+      PipeVpnBridge(
+        log: log,
+        transport: _FakeTransport({
+          'device.id': {
+            'device_id': 'win-0123456789abcdef0123456789abcdef',
+            'model': 'Windows PC',
+          },
+        }),
+      ),
+    );
+    expect(ok.features, same(PlatformFeatures.windows));
+    expect(ok.features.appLinks, isFalse);
+    final id = await ok.identity();
+    expect(id.deviceId, 'win-0123456789abcdef0123456789abcdef');
+    expect(await ok.takeLaunchLink(), isNull);
+    expect(await ok.appIcon('org.telegram.messenger', 48), isNull);
+    for (final f in <Future<Object?> Function()>[
+      ok.installedApps,
+      ok.batteryStatus,
+      ok.openVpnSettings,
+      ok.privateDns,
+      () => ok.lanProbe(const [80], 100),
+    ]) {
       await expectLater(
-        c.connect(),
+        f(),
         throwsA(
-          isA<VpnCommandError>().having(
+          isA<PlatformCommandError>().having(
             (e) => e.code,
             'code',
             'not_supported_on_windows',
           ),
         ),
       );
-      expect((await c.engines()).length, 2);
-    },
-  );
+    }
+    // Другой пользователь Windows — идентификатора компьютера нет, код службы сохраняется.
+    final other = WindowsPlatform(
+      log,
+      PipeVpnBridge(
+        log: log,
+        transport: _FakeTransport(
+          const {},
+          error: IpcError('vpn_not_owner', 'another windows user'),
+        ),
+      ),
+    );
+    await expectLater(
+      other.identity(),
+      throwsA(
+        isA<PlatformCommandError>().having(
+          (e) => e.code,
+          'code',
+          'vpn_not_owner',
+        ),
+      ),
+    );
+  });
+
+  // Названия стран — ICU Windows (icu.dll), без сети: только на Windows (CI windows.yml).
+  test('windows: country names from the ICU of Windows', () async {
+    final ru = await windowsCountryNames(['FI', 'DE', 'XX', 'fi'], 'ru');
+    expect(ru['FI'], 'Финляндия');
+    expect(ru['DE'], 'Германия');
+    expect(ru.containsKey('XX'), isFalse);
+    expect(ru.containsKey('fi'), isFalse);
+    final en = await windowsCountryNames(['US'], 'en');
+    expect(en['US'], 'United States');
+  }, skip: Platform.isWindows ? false : 'Windows only (CI windows.yml)');
 
   // Настоящий канал Windows: функции kernel32 и advapi32 загружаются, SCM отвечает. Без службы — она не установлена
   // (vpn_service_unavailable); в CI со службой (TAYRA_WINDOWS_SERVICE_E2E=1) служба отказывает тесту:

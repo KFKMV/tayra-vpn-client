@@ -44,6 +44,24 @@ func TestClientPolicy(t *testing.T) {
 	if err := (ClientPolicy{}).Check(good); err == nil {
 		t.Error("policy without an image accepted a client")
 	}
+	// Команда администратора: свой tayra-service.exe, только с повышением; без Tool в политике — не принимается.
+	tp := ClientPolicy{Image: p.Image, Tool: `C:\Program Files\Tayra\tayra-service.exe`}
+	tool := good
+	tool.Image = `C:\Program Files\Tayra\tayra-service.exe`
+	if err := tp.Check(tool); err == nil || !strings.Contains(err.Error(), "not elevated") {
+		t.Errorf("not elevated tool: %v", err)
+	}
+	tool.Elevated = true
+	if err := tp.Check(tool); err != nil {
+		t.Errorf("elevated tool: %v", err)
+	}
+	if err := p.Check(tool); err == nil {
+		t.Error("policy without a tool accepted the tool")
+	}
+	tool.SessionUser = "S-1-5-21-1-2-3-1002"
+	if err := tp.Check(tool); err == nil {
+		t.Error("tool of another user accepted")
+	}
 }
 
 // TestServiceSID — SID службы по имени, как его выводит Windows (вектор — NT SERVICE\TrustedInstaller).
@@ -68,5 +86,25 @@ func TestDefaultsInLog(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("log lines lack %q:\n%s", want, text)
 		}
+	}
+}
+
+// TestClientAccept — принятый клиент — Caller: пользователь токена, сессия, команда ли администратора; отказ — без Caller.
+func TestClientAccept(t *testing.T) {
+	p := ClientPolicy{Image: `C:\Program Files\Tayra\Tayra.exe`, Tool: `C:\Program Files\Tayra\tayra-service.exe`}
+	ui := ClientIdentity{PID: 100, Image: `C:\Program Files\Tayra\Tayra.exe`, ProcessSession: 3, TokenSession: 3,
+		TokenUser: "S-1-5-21-1-2-3-1001", Level: LevelIdentification, SessionUser: "S-1-5-21-1-2-3-1001"}
+	c, err := p.Accept(ui)
+	if err != nil || c != (Caller{User: "S-1-5-21-1-2-3-1001", Session: 3}) {
+		t.Fatalf("ui: %+v, %v", c, err)
+	}
+	tool := ui
+	tool.Image, tool.Elevated = `C:\Program Files\Tayra\tayra-service.exe`, true
+	if c, err := p.Accept(tool); err != nil || !c.Tool {
+		t.Fatalf("tool: %+v, %v", c, err)
+	}
+	ui.SessionUser = "S-1-5-21-1-2-3-1002"
+	if c, err := p.Accept(ui); err == nil || c != (Caller{}) {
+		t.Fatalf("rejected client: %+v, %v", c, err)
 	}
 }

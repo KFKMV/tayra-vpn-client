@@ -15,7 +15,7 @@ import (
 )
 
 // TUN по готовому дескриптору — Android (VpnService.Builder.establish) и живой тест на Linux. На Windows дескриптора
-// нет: TUN создаёт sing-box через Wintun (platform_windows.go, этап W1).
+// нет: TUN создаёт sing-tun через Wintun (platform_windows.go).
 
 // OpenInterface — TUN по дескриптору службы (VpnService.Builder.establish). Дескриптор дублируется: sing-box
 // закрывает свою копию при остановке, а служба держит свою, пока туннель нужен, — смена конфига не закрывает TUN.
@@ -60,10 +60,23 @@ func tunName(fd int) (string, error) {
 	return unix.ByteSliceToString(ifr[:]), nil
 }
 
-// checkTun — у службы Android есть дескриптор TUN (больше 0).
-func checkTun(fd int) error {
-	if fd <= 0 {
-		return coreerr.New(coreerr.TunnelOptionsInvalid, "tun descriptor %d", fd)
+// checkPlatform — у службы Android есть дескриптор TUN (больше 0) и сеть телефона; TUN системой sing-box здесь не
+// создаёт (Spec.SystemTun — только Windows).
+func checkPlatform(o StartOptions) error {
+	if o.TunFD <= 0 {
+		return coreerr.New(coreerr.TunnelOptionsInvalid, "tun descriptor %d", o.TunFD)
 	}
-	return nil
+	if o.Spec.SystemTun != nil {
+		return coreerr.New(coreerr.TunnelOptionsInvalid, "system tun is windows only: here the tun comes as a descriptor")
+	}
+	return o.Network.valid()
 }
+
+// checkSetNetwork — смену сети сообщает служба Android.
+func checkSetNetwork() error { return nil }
+
+// Сеть телефона — от службы (без netlink: на Android 11+ он приложению недоступен), монитор сети по умолчанию — её же
+// сведения (monitor, platform.go).
+func (p *platform) UsePlatformDefaultInterfaceMonitor() bool { return true }
+
+func (p *platform) UsePlatformNetworkInterfaces() bool { return true }

@@ -125,7 +125,8 @@ func multiSZ(ss []string) ([]uint16, error) {
 	return append(out, 0), nil
 }
 
-// Uninstall — остановить (до 20 с) и удалить службу TayraVpn. Папку данных не трогает: её убирает установщик (W4).
+// Uninstall — остановить (до 20 с) и удалить службу TayraVpn, затем снять её kill switch. Папку данных не трогает: её
+// убирает установщик (W4).
 func Uninstall() error {
 	m, err := mgr.Connect()
 	if err != nil {
@@ -158,6 +159,11 @@ func Uninstall() error {
 	}
 	if err := s.Delete(); err != nil {
 		return fmt.Errorf("delete service %s: %w", ServiceName, err)
+	}
+	// Kill switch службы (WFP, сессия нединамическая) — снимается явно: без службы его некому снять, и интернет остался
+	// бы закрытым до перезагрузки.
+	if err := RemoveKillSwitch(); err != nil {
+		return fmt.Errorf("service %s deleted, but its kill switch is not removed (wfp): %w", ServiceName, err)
 	}
 	return nil
 }

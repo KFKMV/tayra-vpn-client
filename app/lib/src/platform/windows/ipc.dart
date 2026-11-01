@@ -14,14 +14,28 @@ const ipcMaxFrame = 16 << 20;
 /// Канал команд (запрос — ответ).
 const ipcCmdPipe = r'\\.\pipe\TayraVpn\cmd';
 
-/// Канал событий службы (W1: интерфейс подпишется на него).
+/// Канал событий службы: после hello — состояние, затем каждое изменение (PipeVpnBridge.statusEvents).
 const ipcEventsPipe = r'\\.\pipe\TayraVpn\events';
 
 /// Имя службы в SCM: по нему интерфейс узнаёт PID настоящей службы.
 const ipcServiceName = 'TayraVpn';
 
-/// Методы протокола 1.
-const ipcMethods = ['hello', 'status'];
+/// Методы протокола 1 (contract/ipc/README.md, «Методы протокола 1»).
+const ipcMethods = [
+  'hello',
+  'status',
+  'connect',
+  'disconnect',
+  'device.set',
+  'device.clear',
+  'wg.key',
+  'device.id',
+  'feed.state',
+  'feed.refresh',
+  'log.read',
+  'log.retention',
+  'feed.start',
+];
 
 /// События протокола 1.
 const ipcEvents = ['status'];
@@ -35,11 +49,16 @@ const ipcErrorCodes = [
   'ipc_frame_invalid',
   'ipc_frame_too_large',
   'internal_error',
+  'vpn_not_owner',
+  'start_feed_off',
+  'start_feed_invalid',
+  'start_feed_signature_invalid',
+  'start_feed_expired',
 ];
 
 /// Коды интерфейса Windows (docs/05-errors.md, «Служба Windows»).
 abstract final class WindowsCodes {
-  /// Команды службы, которой на Windows ещё нет (W1–W4): отказ явный, без обращения к службе.
+  /// Команды службы, которой на Windows ещё нет (W2–W4): отказ явный, без обращения к службе.
   static const notSupported = 'not_supported_on_windows';
 
   /// Сервер канала — не процесс службы TayraVpn из SCM (GetNamedPipeServerProcessId ≠ PID службы).
@@ -47,6 +66,10 @@ abstract final class WindowsCodes {
 
   /// Служба не установлена, не запущена или канал не открылся.
   static const serviceUnavailable = 'vpn_service_unavailable';
+
+  /// VPN этого компьютера настроил другой пользователь Windows (владелец устройства у службы): этому пользователю —
+  /// только состояние.
+  static const notOwner = 'vpn_not_owner';
 }
 
 /// Отказ канала: код (службы или интерфейса) и английский текст для журнала.

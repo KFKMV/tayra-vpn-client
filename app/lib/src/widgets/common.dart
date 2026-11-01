@@ -98,6 +98,9 @@ Future<void> openCabinet(
         s.log.warn(
           'cabinet opened as a Custom Tab in ${r.browser}: ${r.reason}',
         );
+      case 'browser':
+        // Windows: Trusted Web Activity нет — кабинет в браузере по умолчанию (docs/08, «Интерфейс на Windows»).
+        s.log.info('cabinet opened in the default browser (${r.reason})');
       case 'none':
         s.log.warn(
           'cabinet opened as a Custom Tab: ${r.reason}; opening it by url_launcher (Custom Tab or the browser)',

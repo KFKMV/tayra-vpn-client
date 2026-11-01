@@ -17,6 +17,7 @@ import (
 	"github.com/kfkmv/android-vpn-client/core/coreinfo"
 	"github.com/kfkmv/android-vpn-client/core/engine"
 	"github.com/kfkmv/android-vpn-client/core/redact"
+	"github.com/kfkmv/android-vpn-client/core/service"
 )
 
 // Conn — соединение канала: именованный канал на Windows, net.Pipe в тестах.
@@ -26,9 +27,25 @@ type Conn interface {
 }
 
 // VerifyFunc — проверка клиента после первого прочитанного кадра (на Windows олицетворение клиента возможно только
-// после чтения из канала): nil — клиент принят, иначе причина отказа для журнала службы. Клиент получает только код
-// ipc_client_rejected.
-type VerifyFunc func() error
+// после чтения из канала): кто он (Caller) — клиент принят, ошибка — причина отказа для журнала службы. Клиент получает
+// только код ipc_client_rejected.
+type VerifyFunc func() (Caller, error)
+
+// Access — кто из принятых клиентов может вызывать метод и кем он приходится владельцу устройства (Owner у службы).
+type Access interface {
+	// Allow — nil или ошибка с кодом (vpn_not_owner).
+	Allow(c Caller, method string) error
+	// Relation — none, self или other (поле owner состояния).
+	Relation(c Caller) string
+}
+
+type callerKey struct{}
+
+// CallerFrom — вызывающий метода (обработчик получает его в ctx). Нет — это вызов не из канала (ошибка программы).
+func CallerFrom(ctx context.Context) (Caller, bool) {
+	c, ok := ctx.Value(callerKey{}).(Caller)
+	return c, ok
+}
 
 // Handler — метод протокола: params (может быть пустым) → результат (кодируется в JSON) или ошибка. *Error и
 // *coreerr.Error уходят клиенту своим кодом; любая другая ошибка и паника — internal_error со строкой в журнале.
@@ -41,9 +58,11 @@ type Server struct {
 	signed  bool
 	hello   time.Duration
 	methods map[string]Handler
-	status  Status
+	base    Status
+	access  Access
 
 	mu   sync.Mutex
+	vpn  func() service.Status
 	subs map[*subscriber]struct{}
 }
 
@@ -56,35 +75,72 @@ type ServerOptions struct {
 	Signed bool
 	// HelloTimeout — сколько ждать первый кадр (hello) после подключения.
 	HelloTimeout time.Duration
+	// Access — кто может вызывать методы (служба: Owner, владелец устройства).
+	Access Access
 }
 
-// NewServer — сервер протокола с методами версии 1: status отдаёт состояние «не подключено» и движки сборки.
+// NewServer — сервер протокола: hello и status (состояние VPN — SetVPN, до него «не подключено»; движки сборки);
+// остальные методы регистрирует служба (Handle).
 func NewServer(o ServerOptions) (*Server, error) {
-	if o.Log == nil || o.Build == "" || o.HelloTimeout <= 0 {
-		return nil, fmt.Errorf("ipc server options: log %t, build %q, hello timeout %s", o.Log != nil, o.Build, o.HelloTimeout)
+	if o.Log == nil || o.Build == "" || o.HelloTimeout <= 0 || o.Access == nil {
+		return nil, fmt.Errorf("ipc server options: log %t, build %q, hello timeout %s, access %t", o.Log != nil, o.Build,
+			o.HelloTimeout, o.Access != nil)
 	}
 	engines, err := coreinfo.Engines()
 	if err != nil {
 		return nil, fmt.Errorf("ipc server: engines: %w", err)
 	}
-	s := &Server{log: o.Log, build: o.Build, signed: o.Signed, hello: o.HelloTimeout, subs: map[*subscriber]struct{}{}}
-	s.status = Status{State: StateDisconnected, Core: coreinfo.Version, Build: o.Build, Protocol: ProtocolVersion, Engines: engines}
+	s := &Server{log: o.Log, build: o.Build, signed: o.Signed, hello: o.HelloTimeout, access: o.Access,
+		subs: map[*subscriber]struct{}{}}
+	s.base = Status{Status: service.Status{State: service.StateDisconnected, KillSwitch: service.KillSwitchOff,
+		Variants: []service.Variant{}}, Core: coreinfo.Version, Build: o.Build, Protocol: ProtocolVersion, Engines: engines}
 	s.methods = map[string]Handler{
-		MethodStatus: func(context.Context, json.RawMessage) (any, error) { return s.Status(), nil },
+		MethodStatus: func(ctx context.Context, _ json.RawMessage) (any, error) {
+			c, _ := CallerFrom(ctx)
+			return s.Status(c), nil
+		},
 	}
 	return s, nil
 }
 
-// Status — текущее состояние службы (ответ status и первое событие канала events).
-func (s *Server) Status() Status { return s.status }
+// Handle — метод протокола (служба регистрирует connect, disconnect, device.*, wg.key; методы — Methods).
+func (s *Server) Handle(method string, h Handler) { s.methods[method] = h }
 
-// Состояния туннеля в Status.State. W0 знает только «не подключено»: туннеля в службе ещё нет (W1).
-const StateDisconnected = "disconnected"
+// SetVPN — откуда брать состояние VPN для status (автомат службы, service.Machine.Status); nil — «не подключено».
+func (s *Server) SetVPN(f func() service.Status) {
+	s.mu.Lock()
+	s.vpn = f
+	s.mu.Unlock()
+}
 
-// Status — ответ status и данные события status: состояние туннеля и что за ядро в службе (как engines() на
-// Android). Адресов, ключей и параметров серверов здесь нет.
+// Status — текущее состояние службы для вызывающего c (ответ status и первое событие канала events).
+func (s *Server) Status(c Caller) Status {
+	s.mu.Lock()
+	f := s.vpn
+	s.mu.Unlock()
+	st := s.base
+	if f != nil {
+		st.Status = f()
+	}
+	st.Owner = s.access.Relation(c)
+	return st
+}
+
+// WithVPN — состояние службы с данным состоянием VPN для вызывающего c (данные события status).
+func (s *Server) WithVPN(v service.Status, c Caller) Status {
+	st := s.base
+	st.Status = v
+	st.Owner = s.access.Relation(c)
+	return st
+}
+
+// Status — ответ status и данные события status: состояние VPN (service.Status: состояние автомата, код отказа, текущий
+// вариант, kill switch, варианты ленты), кем вызывающий приходится владельцу устройства и что за ядро в службе (как
+// engines() на Android). Адресов, ключей, адреса ленты, SID и параметров серверов здесь нет.
 type Status struct {
-	State    string            `json:"state"`
+	service.Status
+	// Owner — кем вызывающий приходится владельцу устройства: none, self, other (Owner.Relation).
+	Owner    string            `json:"owner"`
 	Core     string            `json:"core"`
 	Build    string            `json:"build"`
 	Protocol int               `json:"protocol"`
@@ -97,9 +153,11 @@ func (s *Server) ServeCmd(ctx context.Context, c Conn, verify VerifyFunc) error 
 	defer s.closeConn(c, "cmd")
 	stop := context.AfterFunc(ctx, func() { s.closeConn(c, "cmd") })
 	defer stop()
-	if err := s.handshake(c, verify); err != nil {
+	caller, err := s.handshake(c, verify)
+	if err != nil {
 		return err
 	}
+	cctx := context.WithValue(ctx, callerKey{}, caller)
 	for {
 		body, err := ReadFrame(c)
 		if errors.Is(err, io.EOF) {
@@ -128,7 +186,9 @@ func (s *Server) ServeCmd(ctx context.Context, c Conn, verify VerifyFunc) error 
 		case !ok:
 			herr = errorf(CodeMethodUnknown, "method %q is not in protocol %d", req.Method, ProtocolVersion)
 		default:
-			out, herr = s.call(ctx, req, h)
+			if herr = s.access.Allow(caller, req.Method); herr == nil {
+				out, herr = s.call(cctx, req, h)
+			}
 		}
 		if err := s.reply(c, req.ID, out, herr); err != nil {
 			return err
@@ -136,16 +196,18 @@ func (s *Server) ServeCmd(ctx context.Context, c Conn, verify VerifyFunc) error 
 	}
 }
 
-// ServeEvents — канал событий: hello с проверкой клиента, затем событие status сразу и каждое Publish до закрытия.
-// Канал односторонний: кадр от клиента после hello — закрытие со строкой в журнале.
-func (s *Server) ServeEvents(ctx context.Context, c Conn, verify VerifyFunc, status func() any) error {
+// ServeEvents — канал событий: hello с проверкой клиента, затем событие status сразу и каждое PublishStatus и Publish
+// до закрытия. Состояние — своё для каждого подписчика (поле owner). Канал односторонний: кадр от клиента после hello —
+// закрытие со строкой в журнале.
+func (s *Server) ServeEvents(ctx context.Context, c Conn, verify VerifyFunc) error {
 	defer s.closeConn(c, "events")
 	stop := context.AfterFunc(ctx, func() { s.closeConn(c, "events") })
 	defer stop()
-	if err := s.handshake(c, verify); err != nil {
+	caller, err := s.handshake(c, verify)
+	if err != nil {
 		return err
 	}
-	sub := &subscriber{ch: make(chan []byte, eventQueue)}
+	sub := &subscriber{ch: make(chan []byte, eventQueue), caller: caller}
 	s.mu.Lock()
 	s.subs[sub] = struct{}{}
 	s.mu.Unlock()
@@ -154,7 +216,7 @@ func (s *Server) ServeEvents(ctx context.Context, c Conn, verify VerifyFunc, sta
 		delete(s.subs, sub)
 		s.mu.Unlock()
 	}()
-	first, err := encodeEvent(EventStatus, status())
+	first, err := encodeEvent(EventStatus, s.Status(caller))
 	if err != nil {
 		return err
 	}
@@ -191,11 +253,12 @@ func (s *Server) ServeEvents(ctx context.Context, c Conn, verify VerifyFunc, sta
 const eventQueue = 64
 
 type subscriber struct {
-	ch   chan []byte
-	gone bool
+	ch     chan []byte
+	caller Caller
+	gone   bool
 }
 
-// Publish — событие всем подключённым клиентам канала events.
+// Publish — событие с одними данными всем подключённым клиентам канала events.
 func (s *Server) Publish(event string, data any) error {
 	b, err := encodeEvent(event, data)
 	if err != nil {
@@ -204,18 +267,37 @@ func (s *Server) Publish(event string, data any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for sub := range s.subs {
-		if sub.gone {
-			continue
-		}
-		select {
-		case sub.ch <- b:
-		default:
-			sub.gone = true
-			close(sub.ch)
-			s.log.Log(engine.LevelWarn, fmt.Sprintf("events: a client does not read, its connection is closed (%d events queued)", eventQueue))
-		}
+		s.send(sub, b)
 	}
 	return nil
+}
+
+// PublishStatus — событие status с состоянием VPN v: каждому подписчику — со своим полем owner.
+func (s *Server) PublishStatus(v service.Status) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for sub := range s.subs {
+		b, err := encodeEvent(EventStatus, s.WithVPN(v, sub.caller))
+		if err != nil {
+			return err
+		}
+		s.send(sub, b)
+	}
+	return nil
+}
+
+// send — кадр подписчику; очередь полна (клиент не читает) — его соединение закрывается со строкой журнала. Под s.mu.
+func (s *Server) send(sub *subscriber, b []byte) {
+	if sub.gone {
+		return
+	}
+	select {
+	case sub.ch <- b:
+	default:
+		sub.gone = true
+		close(sub.ch)
+		s.log.Log(engine.LevelWarn, fmt.Sprintf("events: a client does not read, its connection is closed (%d events queued)", eventQueue))
+	}
 }
 
 func encodeEvent(event string, data any) ([]byte, error) {
@@ -246,47 +328,49 @@ func (e *RejectedError) Error() string {
 
 func (e *RejectedError) Unwrap() []error { return []error{e.Reason, e.ReplyErr} }
 
-// handshake — первый кадр, проверка клиента, затем hello. Порядок намеренный: клиент, которого служба не приняла,
-// не узнаёт даже версий (ответ — только ipc_client_rejected).
-func (s *Server) handshake(c Conn, verify VerifyFunc) error {
+// handshake — первый кадр, проверка клиента, затем hello; ответ — кто клиент. Порядок намеренный: клиент, которого
+// служба не приняла, не узнаёт даже версий (ответ — только ipc_client_rejected).
+func (s *Server) handshake(c Conn, verify VerifyFunc) (Caller, error) {
+	var none Caller
 	if err := c.SetReadDeadline(time.Now().Add(s.hello)); err != nil {
-		return fmt.Errorf("hello deadline: %w", err)
+		return none, fmt.Errorf("hello deadline: %w", err)
 	}
 	body, err := ReadFrame(c)
 	if err != nil {
 		var fe *Error
 		if errors.As(err, &fe) {
-			return errors.Join(fe, s.reply(c, 0, nil, fe))
+			return none, errors.Join(fe, s.reply(c, 0, nil, fe))
 		}
-		return fmt.Errorf("no hello within %s: %w", s.hello, err)
+		return none, fmt.Errorf("no hello within %s: %w", s.hello, err)
 	}
 	req, rerr := decodeRequest(body)
-	if verr := verify(); verr != nil {
+	caller, verr := verify()
+	if verr != nil {
 		werr := s.reply(c, req.ID, nil, errorf(CodeClientRejected, "the vpn service did not accept this client"))
-		return &RejectedError{Reason: verr, ReplyErr: werr}
+		return none, &RejectedError{Reason: verr, ReplyErr: werr}
 	}
 	if rerr != nil {
-		return errors.Join(rerr, s.reply(c, req.ID, nil, rerr))
+		return none, errors.Join(rerr, s.reply(c, req.ID, nil, rerr))
 	}
 	if req.Method != MethodHello {
 		e := errorf(CodeHelloRequired, "the first message is %q, not hello", req.Method)
-		return errors.Join(e, s.reply(c, req.ID, nil, e))
+		return none, errors.Join(e, s.reply(c, req.ID, nil, e))
 	}
 	var p HelloParams
 	if err := strictDecode(req.Params, &p); err != nil {
 		e := errorf(CodeFrameInvalid, "hello params: %v", err)
-		return errors.Join(e, s.reply(c, req.ID, nil, e))
+		return none, errors.Join(e, s.reply(c, req.ID, nil, e))
 	}
 	if p.Protocol != ProtocolVersion {
 		e := errorf(CodeVersionMismatch, "client protocol %d, service protocol %d (client build %q, service build %q)",
 			p.Protocol, ProtocolVersion, p.Build, s.build)
-		return errors.Join(e, s.reply(c, req.ID, nil, e))
+		return none, errors.Join(e, s.reply(c, req.ID, nil, e))
 	}
 	if err := c.SetReadDeadline(time.Time{}); err != nil {
-		return fmt.Errorf("clear hello deadline: %w", err)
+		return none, fmt.Errorf("clear hello deadline: %w", err)
 	}
 	s.log.Log(engine.LevelInfo, fmt.Sprintf("ipc: client build %q connected (protocol %d)", redact.Line(p.Build), p.Protocol))
-	return s.reply(c, req.ID, HelloResult{Protocol: ProtocolVersion, Build: s.build, Core: coreinfo.Version, Signed: s.signed}, nil)
+	return caller, s.reply(c, req.ID, HelloResult{Protocol: ProtocolVersion, Build: s.build, Core: coreinfo.Version, Signed: s.signed}, nil)
 }
 
 // call — обработчик с перехватом паники: паника не роняет службу, а становится internal_error с местом в журнале.
@@ -331,6 +415,10 @@ func (s *Server) wireError(err error) *Error {
 	var ce *coreerr.Error
 	if errors.As(err, &ce) {
 		return &Error{Code: ce.Code, Message: redact.Line(ce.Error())}
+	}
+	var se *service.CodeError
+	if errors.As(err, &se) {
+		return &Error{Code: se.Code, Message: redact.Line(se.Message)}
 	}
 	s.log.Log(engine.LevelError, "ipc: error without a code: "+redact.Line(err.Error()))
 	return errorf(CodeInternal, "error without a code (see the service log)")

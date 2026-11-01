@@ -1,6 +1,7 @@
-// «Лицензии» и «Исходный код» в настройках (GPL-3.0; settings_screen.dart, lib/src/licenses.dart; docs/04, «Лицензии в
-// приложении», «Архив исходников»): страница лицензий с названием и версией приложения, записи Go-компонентов из
-// assets/licenses/ по версиям core/go.mod, ссылка на архив исходников этой версии во внешнем браузере.
+// «Лицензия» и «Исходный код» в настройках (GPL-3.0; settings_screen.dart, license_screen.dart, lib/src/licenses.dart;
+// docs/04, «Лицензии в приложении», «Исходники выпусков»): экран GPL-3.0 с текстом лицензии, лицензии компонентов —
+// ссылкой на нём (записи Go-компонентов из assets/licenses/ по версиям core/go.mod), ссылка на исходники этой версии в
+// публичном репозитории во внешнем браузере.
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -31,6 +32,25 @@ Future<Harness> _settings(WidgetTester tester, String lang, String key) async {
   return h;
 }
 
+/// Открывает экран «Лицензия» и ждёт текст GPL: он читается из ресурсов настоящим вводом-выводом, вне тестового
+/// времени.
+Future<void> _openLicense(WidgetTester tester) async {
+  await tester.tap(find.byKey(const Key('settings-licenses')));
+  await tester.pump();
+  for (
+    var i = 0;
+    i < 100 && find.byKey(const Key('license-text')).evaluate().isEmpty;
+    i++
+  ) {
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    );
+    await tester.pump();
+  }
+  await tester.pumpAndSettle();
+  expect(find.byKey(const Key('license-text')), findsOneWidget);
+}
+
 /// Версия модуля [path] из core/go.mod (require).
 String _goModVersion(String path) {
   final m = RegExp(
@@ -56,12 +76,15 @@ class _TestAssets extends CachingAssetBundle {
 }
 
 void main() {
-  test('source archive address: this version on dl.tayravpn.com', () {
-    expect(
-      sourceArchiveUrl(appVersionName).toString(),
-      'https://dl.tayravpn.com/android/source/tayra-$appVersionName-src.tar.gz',
-    );
-  });
+  test(
+    'source code address: the tag of this version in the public repository',
+    () {
+      expect(
+        sourceCodeUrl(appVersionName).toString(),
+        'https://github.com/KFKMV/tayra-vpn-client/tree/v$appVersionName',
+      );
+    },
+  );
 
   test('component licenses: the app, sing-box, Xray and amneziawg-go at go.mod versions, Go itself', () async {
     final log = AppLog();
@@ -129,21 +152,27 @@ void main() {
 
   for (final lang in ['en', 'ru']) {
     testWidgets(
-      'licenses ($lang): the license page with the app name, version and GPL notice',
+      'license ($lang): GPL-3.0 with its text, component licenses behind one link',
       (tester) async {
         await _settings(tester, lang, 'settings-licenses');
         final l = lookupAppLocalizations(Locale(lang));
         expect(find.text(l.settingsLicenses), findsOneWidget);
         expect(find.text(l.settingsLicensesDescription), findsOneWidget);
-        await tester.tap(find.byKey(const Key('settings-licenses')));
+        expect(l.settingsLicensesDescription, contains('GPL-3.0'));
+        await _openLicense(tester);
+        expect(find.text(l.settingsLicensesLegalese), findsOneWidget);
+        final text = tester.widget<SelectableText>(
+          find.byKey(const Key('license-text')),
+        );
+        expect(text.data, contains('GNU GENERAL PUBLIC LICENSE'));
+        expect(find.text(l.settingsComponentLicenses), findsOneWidget);
+        await tester.tap(find.byKey(const Key('component-licenses')));
         await tester.pumpAndSettle();
         expect(find.byType(LicensePage), findsOneWidget);
-        expect(find.text(l.appTitle), findsWidgets);
         expect(
           find.text(l.settingsVersion(appVersionName, appVersionCode)),
           findsOneWidget,
         );
-        expect(find.text(l.settingsLicensesLegalese), findsOneWidget);
       },
     );
 
@@ -163,7 +192,7 @@ void main() {
         );
         await tester.tap(find.byKey(const Key('settings-source-code')));
         await tester.pumpAndSettle();
-        expect(h.platform.external, [sourceArchiveUrl(appVersionName)]);
+        expect(h.platform.external, [sourceCodeUrl(appVersionName)]);
         expect(h.platform.opened, isEmpty);
       },
     );
@@ -174,7 +203,8 @@ void main() {
   ) async {
     final h = await _settings(tester, 'en', 'settings-licenses');
     registerComponentLicenses(h.services.log);
-    await tester.tap(find.byKey(const Key('settings-licenses')));
+    await _openLicense(tester);
+    await tester.tap(find.byKey(const Key('component-licenses')));
     // Страница собирает лицензии вне тестового времени (ресурсы, разбор в изоляте): ждём, пока уйдёт индикатор.
     await tester.pump();
     for (

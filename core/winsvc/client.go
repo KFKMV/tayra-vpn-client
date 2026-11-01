@@ -33,12 +33,19 @@ type ClientIdentity struct {
 	// SessionUser — SID пользователя сессии (WTSQueryUserToken); "" и SessionUserErr — не узнать.
 	SessionUser    string
 	SessionUserErr error
+	// Elevated — токен клиента повышен (TokenElevation: «запуск от имени администратора»).
+	Elevated bool
 }
 
-// ClientPolicy — кого служба принимает в канал.
+// ClientPolicy — кого служба принимает в канал: интерфейс Tayra.exe из папки службы и свою команду администратора —
+// tayra-service.exe из той же папки, запущенную с повышением (диагностика: status, connect, disconnect, set-device,
+// clear-device, wg-key; docs/08, «Команды администратора»). Обоих — только из интерактивной сессии, от её пользователя, с
+// уровнем «идентификация». Кто из принятых может управлять VPN — Owner (владелец устройства).
 type ClientPolicy struct {
 	// Image — полный путь Tayra.exe в папке службы (Config.ClientImage).
 	Image string
+	// Tool — полный путь tayra-service.exe (os.Executable службы); "" — команда администратора не принимается.
+	Tool string
 }
 
 // Check — клиент принят (nil) или причина отказа для журнала службы. В причине нет SID и полного пути клиента: только
@@ -50,8 +57,12 @@ func (p ClientPolicy) Check(id ClientIdentity) error {
 	if p.Image == "" {
 		return errors.New("client policy has no image path")
 	}
-	if !samePath(id.Image, p.Image) {
+	tool := p.Tool != "" && samePath(id.Image, p.Tool)
+	if !samePath(id.Image, p.Image) && !tool {
 		return fmt.Errorf("client image %q is not %s", baseName(id.Image), p.Image)
+	}
+	if tool && !id.Elevated {
+		return errors.New("admin tool client is not elevated (run it as administrator)")
 	}
 	if id.ProcessSession == 0 {
 		return errors.New("client process is in session 0, not an interactive session")
@@ -69,6 +80,25 @@ func (p ClientPolicy) Check(id ClientIdentity) error {
 		return fmt.Errorf("client user is not the user of session %d", id.ProcessSession)
 	}
 	return nil
+}
+
+// Caller — кто вызывает метод канала (после проверки клиента, ClientPolicy.Accept): пользователь токена (SID — только
+// для сверки с владельцем устройства, в журнал не пишется), его сессия и команда ли это администратора.
+type Caller struct {
+	// User — SID пользователя токена клиента.
+	User string
+	// Session — интерактивная сессия клиента (номер — для журнала).
+	Session uint32
+	// Tool — команда администратора (tayra-service.exe этой папки с повышением), а не интерфейс.
+	Tool bool
+}
+
+// Accept — клиент принят ([ClientPolicy.Check]) и кто он для методов канала.
+func (p ClientPolicy) Accept(id ClientIdentity) (Caller, error) {
+	if err := p.Check(id); err != nil {
+		return Caller{}, err
+	}
+	return Caller{User: id.TokenUser, Session: id.ProcessSession, Tool: p.Tool != "" && samePath(id.Image, p.Tool)}, nil
 }
 
 // samePath — пути Windows равны без учёта регистра и вида разделителей (пути образов NTFS регистр не различают).

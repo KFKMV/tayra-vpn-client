@@ -133,6 +133,28 @@ type Spec struct {
 	CacheDir string
 	// LogLevel — уровень журнала sing-box (warn: подробности соединений с адресами не нужны).
 	LogLevel string
+	// SystemTun — TUN и маршруты создаёт сам sing-box (Windows: Wintun, вшитый в sing-tun; docs/08-windows-architecture.md,
+	// «Туннель»). nil — TUN по готовому дескриптору службы и маршруты системы (Android, VpnService.Builder): в конфиге
+	// тогда нет ни auto_route, ни имени интерфейса — конфиг Android от этого поля не меняется.
+	SystemTun *SystemTun
+}
+
+// SystemTun — TUN, который создаёт sing-box: имя адаптера, маршруты мимо TUN и (только для живого теста) сети в TUN.
+// auto_route: true и strict_route: false — всегда: kill switch на Windows — своя прослойка WFP службы
+// (core/winsvc/firewall), а не strict_route sing-box (решение 30.10.2026, docs/08).
+type SystemTun struct {
+	// InterfaceName — имя адаптера в системе («Tayra»).
+	InterfaceName string
+	// RouteExclude — сети мимо TUN (route_exclude_address): tun_exclude ленты без сетей, которые идут в TUN всегда
+	// (сеть TUN, peer.tunnel_net; tunnel.windowsRoutes).
+	RouteExclude []string
+	// RouteAddress — сети в TUN (route_address); пусто — весь IPv4 и IPv6 (обычная работа). Непустое — только живой тест на
+	// раннере CI: туннель забирает лишь тестовые сети, а не сеть всей машины.
+	RouteAddress []string
+	// DNSMode — dns_mode входа TUN: "" — умолчание sing-tun при auto_route (hijack: DNS адаптера — адрес в сети TUN,
+	// 172.19.0.2, его запросы перехватывает правило hijack-dns); "disabled" — только живой тест на раннере CI: DNS системы
+	// раннера в TUN не уходит.
+	DNSMode string
 }
 
 // DirectApps — приложения «напрямую через Tayra» в TUN: при bypass — Packages (direct только их соединения), при only —
@@ -244,6 +266,16 @@ func Config(s Spec) (map[string]any, error) {
 	}
 	if s.CacheDir == "" || s.LogLevel == "" {
 		return bad("cache dir and log level are required")
+	}
+	if t := s.SystemTun; t != nil {
+		if t.InterfaceName == "" {
+			return bad("system tun without an interface name")
+		}
+		for _, c := range append(slices.Clone(t.RouteExclude), t.RouteAddress...) {
+			if _, err := netip.ParsePrefix(c); err != nil {
+				return nil, coreerr.Wrap(coreerr.TunnelOptionsInvalid, err, "system tun route %q", c)
+			}
+		}
 	}
 	outbound := func(v string) (string, error) {
 		switch v {
@@ -391,17 +423,37 @@ func Config(s Spec) (map[string]any, error) {
 		// лабораторного теста (TrustRootForTest) — только в тестовом бинарнике.
 		"certificate": certificateOptions(),
 		"dns":         dns,
-		"inbounds": []any{map[string]any{"type": "tun", "tag": TagTUN,
-			"address": []string{s.Inet4.String(), s.Inet6.String()}, "mtu": s.MTU,
-			// gVisor: стек целиком в процессе, без слушающих сокетов (у стека system — TCP-порт на адресе TUN).
-			"stack": "gvisor"}},
-		"outbounds": outbounds,
+		"inbounds":    []any{tunInbound(s)},
+		"outbounds":   outbounds,
 		// auto_detect_interface — как у libbox на Android: каждый сокет sing-box наружу проходит через
 		// AutoDetectInterfaceControl платформы, то есть через VpnService.protect (platform.go).
 		"route": map[string]any{"rules": rules, "final": final, "auto_detect_interface": true},
 		"experimental": map[string]any{"cache_file": map[string]any{"enabled": true, "path": "cache.db",
 			"store_fakeip": false, "store_rdrc": false}},
 	}, nil
+}
+
+// tunInbound — вход TUN. Стек gVisor: целиком в процессе, без слушающих сокетов (у стека system — TCP-порт на адресе
+// TUN). SystemTun — ещё имя адаптера, auto_route и сети мимо TUN (Windows).
+func tunInbound(s Spec) map[string]any {
+	in := map[string]any{"type": "tun", "tag": TagTUN, "address": []string{s.Inet4.String(), s.Inet6.String()}, "mtu": s.MTU,
+		"stack": "gvisor"}
+	if t := s.SystemTun; t != nil {
+		in["interface_name"] = t.InterfaceName
+		in["auto_route"] = true
+		// strict_route выключен явно: блокировку мимо туннеля держит WFP службы (kill switch), а не sing-box.
+		in["strict_route"] = false
+		if len(t.RouteExclude) > 0 {
+			in["route_exclude_address"] = t.RouteExclude
+		}
+		if len(t.RouteAddress) > 0 {
+			in["route_address"] = t.RouteAddress
+		}
+		if t.DNSMode != "" {
+			in["dns_mode"] = t.DNSMode
+		}
+	}
+	return in
 }
 
 // aaaaRule — правило DNS для AAAA-запросов имён правила маршрута rule (пусто — все оставшиеся имена, final) с

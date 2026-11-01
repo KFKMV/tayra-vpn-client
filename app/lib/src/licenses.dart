@@ -8,13 +8,17 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'log.dart';
-import 'update/release_list.dart';
 
-/// Архив исходников версии [version] (GPL-3.0 §6d): его выпуск кладёт на dl.tayravpn.com рядом с APK
-/// (tool/source-archive.sh, docs/04-build-and-release.md, «Архив исходников»).
-Uri sourceArchiveUrl(String version) => Uri.parse(
-  '$releaseDownloadOrigin/android/source/tayra-$version-src.tar.gz',
-);
+/// Публичный репозиторий исходников выпусков (GPL-3.0 §6d): выпуск кладёт туда исходники своей версии коммитом с
+/// тегом `v<версия>` (tool/source-archive.sh, docs/04-build-and-release.md, «Исходники выпусков»).
+const sourceRepository = 'https://github.com/KFKMV/tayra-vpn-client';
+
+/// Исходники версии [version] — тег выпуска в [sourceRepository].
+Uri sourceCodeUrl(String version) =>
+    Uri.parse('$sourceRepository/tree/v$version');
+
+/// Текст лицензии самого приложения (GPL-3.0) — тот же файл, что запись «Tayra VPN» в [licensesIndexAsset].
+const appLicenseAsset = 'assets/licenses/GPL-3.0.txt';
 
 /// Список записей: какие пакеты под каким текстом (`index.json`).
 const licensesIndexAsset = 'assets/licenses/index.json';

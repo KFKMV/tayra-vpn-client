@@ -109,6 +109,13 @@ void main() {
       'code_challenge': 'c' * 43,
       'state': 's' * 20,
     });
+    await a.googleStart(
+      challenge: 'c' * 43,
+      state: 's' * 20,
+      redirectUri: Uri.parse('http://127.0.0.1:50123/tayra-sign-in'),
+    );
+    expect(p.body(1)['redirect_uri'], 'http://127.0.0.1:50123/tayra-sign-in');
+    p.seen.removeAt(1);
     final r = await a.googleFinish(result: 'r1', verifier: 'v1');
     expect((r as SignedIn).session.token, 'g1');
     expect(p.body(1), {
@@ -127,6 +134,43 @@ void main() {
     expect(me.googleLinked, isTrue);
     expect(me.googleEmail, 'a@gmail.com');
   });
+
+  test(
+    'telegram sign-in of the desktop app: loopback start and finish',
+    () async {
+      final p = FakePanel()
+        ..on(
+          'POST /v1/auth/telegram/app/start',
+          200,
+          '{"attempt": "att", "url": "https://my.example.net/login/telegram-app?attempt=att", "expires_at": "2026-11-01T12:10:00Z"}',
+        )
+        ..on(
+          'POST /v1/auth/telegram/app/finish',
+          200,
+          '{"token": "t1", "user_id": 7, "expires_at": "2027-04-28T10:00:00Z"}',
+        );
+      final a = p.api();
+      final st = await a.telegramAppStart(
+        challenge: 'c' * 43,
+        state: 's' * 20,
+        redirectUri: Uri.parse('http://127.0.0.1:50123/tayra-sign-in'),
+      );
+      expect(st.url.path, '/login/telegram-app');
+      expect(st.toString(), isNot(contains('att')));
+      expect(p.body(0), {
+        'code_challenge': 'c' * 43,
+        'state': 's' * 20,
+        'redirect_uri': 'http://127.0.0.1:50123/tayra-sign-in',
+      });
+      final r = await a.telegramAppFinish(code: 'k1', verifier: 'v1');
+      expect((r as SignedIn).session.token, 't1');
+      expect(p.body(1), {
+        'code': 'k1',
+        'code_verifier': 'v1',
+        'session': 'app',
+      });
+    },
+  );
 
   test('google: older panel without sign_in.google and google', () async {
     final p = FakePanel()

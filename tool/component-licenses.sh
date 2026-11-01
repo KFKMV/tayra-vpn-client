@@ -81,6 +81,10 @@ if [ -n "$missing" ]; then
   echo "component licenses: no LICENSE/COPYING/NOTICE file in the module root:$missing (add the text by hand and describe why)" >&2
   exit 1
 fi
+# Код, скопированный в репозиторий, а не модуль Go: текст лицензии лежит рядом с кодом (docs/08, «Зависимости и
+# лицензии»). Kill switch службы Windows — на основе wireguard-windows tunnel/firewall (MIT).
+add_text "golang.zx2c4.com/wireguard/windows v1.1.1 (tunnel/firewall, adapted in core/winsvc/firewall)" \
+  "$root/core/winsvc/firewall/COPYING" golang.zx2c4.com-wireguard-windows
 
 # Библиотеки Android — прямые зависимости implementation(...) приложения; лицензия известна для групп ниже, другая
 # группа — ошибка: её лицензию нужно проверить и добавить сюда. Транзитивные AndroidX и Kotlin плагинов Flutter — те же

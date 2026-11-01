@@ -649,12 +649,25 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
                 l.deviceSettingsSectionSites,
                 l.deviceSettingsSectionSitesHint,
               ),
-              ...section(
-                'apps',
-                l.deviceSettingsSectionApps,
-                l.deviceSettingsSectionAppsHint,
-              ),
-              _blockNoticeTile(l),
+              // Правила приложений — пакеты Android: на Windows VPN для всего компьютера (служба пишет это в журнал), так
+              // что раздел — только пояснение, без переключателей (docs/08, «Интерфейс на Windows»).
+              if (s.platform.features.perAppRules) ...[
+                ...section(
+                  'apps',
+                  l.deviceSettingsSectionApps,
+                  l.deviceSettingsSectionAppsHint,
+                ),
+                _blockNoticeTile(l),
+              ] else if (settingSections['apps']!.any(byKey.containsKey)) ...[
+                _header('apps', l.deviceSettingsSectionApps, null),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: Text(
+                    l.deviceSettingsAppsAndroidOnly,
+                    key: const Key('apps-android-only'),
+                  ),
+                ),
+              ],
               if (rest.isNotEmpty) ...[
                 _header('more', l.deviceSettingsSectionMore, null),
                 for (final x in rest) ..._tiles(l, x, values),

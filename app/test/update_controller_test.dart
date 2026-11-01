@@ -407,8 +407,13 @@ void main() {
     await pumpEventQueue();
     expect(r.u.phase, UpdatePhase.available);
     expect(r.u.error!.code, UpdateCodes.installConflict);
-    await pumpEventQueue();
-    expect(File(files.single.path).existsSync(), isFalse);
+    // Удаление идёт в фоне (unawaited) настоящим вводом-выводом: на диске Windows оно может не успеть за
+    // pumpEventQueue — ждём до 2 с.
+    final rejected = File(files.single.path);
+    for (var i = 0; i < 100 && rejected.existsSync(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    expect(rejected.existsSync(), isFalse);
     // Незнакомый код установщика — общий update_install_failed.
     await r.u.download();
     await r.u.install();

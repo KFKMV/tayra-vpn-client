@@ -1,13 +1,15 @@
 # Tayra VPN — source code / исходный код
 
+Copyright © 2026 Tayra Digital LLP (ТОО «Tayra Digital»). Licensed under GPL-3.0 (`LICENSE`).
+
 [English](#english) · [Русский](#русский)
 
 ## English
 
-This archive is the source code of the Tayra VPN app for Android and Windows, of the version named in the archive
-(`tayra-<version>/`, the same as `version:` in `app/pubspec.yaml`). The app is licensed under the GNU General Public
-License version 3 (GPL-3.0), see `LICENSE`. Source archives of every release are at `https://dl.tayravpn.com`, next
-to the app itself.
+This is the source code of the Tayra VPN app for Android and Windows, of the version in `version:` of
+`app/pubspec.yaml`. The app is licensed under the GNU General Public License version 3 (GPL-3.0), see `LICENSE`. The
+source code of every release is at `https://github.com/KFKMV/tayra-vpn-client`: one commit and one tag `v<version>` per
+release.
 
 ### Contents
 
@@ -73,6 +75,10 @@ cd core && go build -tags with_gvisor,with_quic,with_utls,badlinkname,tfogo_chec
   -ldflags "-checklinkname=0 -s -w -buildid=" -o ../app/build/windows/x64/runner/Release/tayra-service.exe ./cmd/tayra-service
 ```
 
+Optional for the service: `-X github.com/kfkmv/android-vpn-client/core/winsvc.StartFeedPubKeys=<public keys>` inside
+`-ldflags` — the public Ed25519 keys of the start feed of the bot sign-in package (base64 of 32 bytes, comma-separated).
+Without it the service does not take the start feed (`start_feed_off`).
+
 ### Tests
 
 ```sh
@@ -99,10 +105,9 @@ The app shows all of these licenses in Settings → Licenses.
 
 ## Русский
 
-Этот архив — исходный код приложения Tayra VPN для Android и Windows той версии, что в имени архива
-(`tayra-<версия>/`, она же `version:` в `app/pubspec.yaml`). Лицензия приложения — GNU General Public License версии 3
-(GPL-3.0), см. `LICENSE`. Архивы исходников каждого выпуска лежат на `https://dl.tayravpn.com` рядом с самим
-приложением.
+Это исходный код приложения Tayra VPN для Android и Windows той версии, что в `version:` файла `app/pubspec.yaml`.
+Лицензия приложения — GNU General Public License версии 3 (GPL-3.0), см. `LICENSE`. Исходный код каждого выпуска — в
+`https://github.com/KFKMV/tayra-vpn-client`: на выпуск один коммит и тег `v<версия>`.
 
 ### Состав
 
@@ -167,6 +172,10 @@ cd app && flutter build windows --release --dart-define=TAYRA_API_URLS=<адре
 cd core && go build -tags with_gvisor,with_quic,with_utls,badlinkname,tfogo_checklinkname0 -trimpath \
   -ldflags "-checklinkname=0 -s -w -buildid=" -o ../app/build/windows/x64/runner/Release/tayra-service.exe ./cmd/tayra-service
 ```
+
+Для службы по желанию: `-X github.com/kfkmv/android-vpn-client/core/winsvc.StartFeedPubKeys=<открытые ключи>` внутри
+`-ldflags` — открытые ключи Ed25519 стартовой ленты упаковки входа через бота (base64 32 байт через запятую). Без них
+служба стартовую ленту не принимает (`start_feed_off`).
 
 ### Тесты
 

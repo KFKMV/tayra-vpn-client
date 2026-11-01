@@ -273,6 +273,24 @@ class GoogleStart {
   String toString() => 'GoogleStart(until $expiresAt)';
 }
 
+/// Попытка входа приложения на компьютере через Telegram-виджет (`POST /v1/auth/telegram/app/start`): страница кабинета
+/// для браузера и срок попытки.
+class TelegramAppStart {
+  TelegramAppStart({required this.url, required this.expiresAt});
+
+  factory TelegramAppStart.fromJson(JsonReader r) => TelegramAppStart(
+    url: Uri.parse(r.string('url')),
+    expiresAt: r.dateTime('expires_at'),
+  );
+
+  final Uri url;
+  final DateTime expiresAt;
+
+  /// Адрес с номером попытки в журнал не пишется.
+  @override
+  String toString() => 'TelegramAppStart(until $expiresAt)';
+}
+
 /// Итог привязки Google (`POST /v1/me/google`): `linked` или `already_linked` и подтверждённая почта Google (null — нет).
 class GoogleLinkResult {
   GoogleLinkResult({required this.outcome, required this.email});

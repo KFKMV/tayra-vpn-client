@@ -54,7 +54,7 @@ func TestDataDirConsoleACL(t *testing.T) {
 			t.Errorf("%s dacl %v: want inherited entries only", sub, aceList(t, d))
 		}
 	}
-	l, err := OpenLog(filepath.Join(root, "log"), 1<<10, 1, nil)
+	l, err := OpenLog(filepath.Join(root, "log"), 1<<10, 1, LogRetention{Days: 7, From: "the test"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

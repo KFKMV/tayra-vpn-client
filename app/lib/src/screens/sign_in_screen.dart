@@ -8,11 +8,13 @@ import '../../l10n/app_localizations.dart';
 import '../account/bootstrap.dart';
 import '../account/device_store.dart';
 import '../account/google_sign_in.dart';
+import '../account/loopback_sign_in.dart';
 import '../app.dart';
 import '../errors/error_text.dart';
 import '../platform/platform.dart';
 import '../vpn/vpn_controller.dart';
 import '../widgets/common.dart';
+import '../widgets/other_owner_card.dart';
 
 enum _Step { email, code, twoFactor, telegram, bot, bootstrap, google }
 
@@ -20,6 +22,10 @@ enum _Step { email, code, twoFactor, telegram, bot, bootstrap, google }
 /// /app-return/telegram), запасной путь — подтверждение в Telegram-боте (VPN-system docs/05, docs/18), и Google
 /// (Custom Tab на адрес Google с PKCE → App Link /app-return/google; account/google_sign_in.dart). Сессия —
 /// `"session": "app"` (TayraApi.sessionMode), токен — в Keystore (session_store.dart).
+///
+/// Без App Link (Windows, [PlatformFeatures.appLinks] нет) Google и Telegram-виджет возвращаются на loopback приложения
+/// (account/loopback_sign_in.dart, RFC 8252): Google — тем же обменом кода итога с верификатором, Telegram-виджет —
+/// попыткой `/v1/auth/telegram/app/*` с PKCE (docs/08, «Вход на Windows»).
 ///
 /// Ни один адрес API не ответил ([EndpointPool.allFailed]) — ещё и «Войти через Telegram-бота» без панели
 /// (account/bootstrap.dart): ссылка на бота с открытым ключом, код от бота — из буфера обмена при возврате в приложение
@@ -55,6 +61,9 @@ class _SignInScreenState extends State<SignInScreen>
   StreamSubscription<GoogleReturn>? _googleSub;
   Timer? _botPoll;
 
+  /// Ожидание браузера на loopback (Windows): отмена входа его закрывает.
+  LoopbackListener? _loopback;
+
   AppServices get s => widget.services;
 
   @override
@@ -80,6 +89,7 @@ class _SignInScreenState extends State<SignInScreen>
     _code.dispose();
     _package.dispose();
     _botPoll?.cancel();
+    _loopback?.cancel();
     unawaited(_telegramSub?.cancel());
     unawaited(_googleSub?.cancel());
     super.dispose();
@@ -194,6 +204,7 @@ class _SignInScreenState extends State<SignInScreen>
   /// Вход через Google: попытка на панели (S256 верификатора и state — google_sign_in.dart) и адрес Google в Custom Tab;
   /// ответ придёт ссылкой App Link /app-return/google.
   Future<void> _google() async {
+    if (!s.platform.features.appLinks) return _googleLoopback();
     final a = s.google.start(GooglePurpose.signIn);
     setState(() {
       _error = null;
@@ -219,6 +230,186 @@ class _SignInScreenState extends State<SignInScreen>
           _error = actionErrorText(AppLocalizations.of(context), e);
         });
       }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// Страница браузеру после возврата на loopback — на языке интерфейса.
+  LoopbackPages _loopbackPages() {
+    final l = AppLocalizations.of(context);
+    return LoopbackPages(
+      lang: l.localeName,
+      done: l.signInLoopbackPageDone,
+      failed: l.signInLoopbackPageFailed,
+    );
+  }
+
+  /// Отказ возврата на loopback: отмена — строка журнала, остальное — текст с кодом.
+  void _loopbackFailed(String what, LoopbackError e) {
+    _loopback = null;
+    if (e.code == LoopbackError.cancelled) {
+      s.log.info('$what: waiting for the browser is cancelled');
+      return;
+    }
+    s.log.warn('$what: ${e.code}: ${e.message}');
+    if (!mounted) return;
+    setState(() {
+      _step = _Step.email;
+      _error = errorText(
+        AppLocalizations.of(context),
+        code: e.code,
+        message: e.message,
+      );
+    });
+  }
+
+  /// Google без App Link (Windows): адрес возврата — loopback приложения; браузер приносит код итога и state в
+  /// параметрах запроса, дальше — тот же обмен, что у App Link ([_onGoogleReturn]).
+  Future<void> _googleLoopback() async {
+    setState(() {
+      _error = null;
+      _busy = true;
+    });
+    final LoopbackListener listener;
+    try {
+      listener = await LoopbackListener.open(_loopbackPages());
+    } on LoopbackError catch (e) {
+      if (mounted) setState(() => _busy = false);
+      _loopbackFailed('google sign-in', e);
+      return;
+    }
+    _loopback = listener;
+    final a = s.google.start(GooglePurpose.signIn);
+    try {
+      final start = await s.api.googleStart(
+        challenge: a.challenge,
+        state: a.state,
+        redirectUri: listener.redirectUri,
+      );
+      s.log.info(
+        'google sign-in: opening Google in the browser, the answer comes back to the loopback of the app ($start)',
+      );
+      if (mounted) setState(() => _step = _Step.google);
+      await s.platform.openInBrowser(start.url);
+    } on ApiException catch (e) {
+      listener.cancel();
+      _loopback = null;
+      s.google.cancel();
+      _fail(e);
+      if (mounted) setState(() => _step = _Step.email);
+      return;
+    } on PlatformCommandError catch (e) {
+      listener.cancel();
+      _loopback = null;
+      s.google.cancel();
+      if (mounted) {
+        setState(() {
+          _step = _Step.email;
+          _error = actionErrorText(AppLocalizations.of(context), e);
+        });
+      }
+      return;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+    final Map<String, String> q;
+    try {
+      q = await listener.next();
+    } on LoopbackError catch (e) {
+      s.google.cancel();
+      _loopbackFailed('google sign-in', e);
+      return;
+    }
+    _loopback = null;
+    if (!mounted) return;
+    final result = q['google_result'];
+    await _onGoogleReturn(
+      result != null && result.isNotEmpty
+          ? GoogleReturn(result: result, state: q['google_state'])
+          : GoogleReturn(
+              error: q['google_error'] ?? LoopbackError.requestInvalid,
+            ),
+    );
+  }
+
+  /// Telegram-виджет без App Link (Windows): попытка с PKCE на панели, страница кабинета в браузере, код итога — на
+  /// loopback приложения, затем обмен кода с верификатором (`/v1/auth/telegram/app/*`).
+  Future<void> _telegramLoopback() async {
+    setState(() {
+      _error = null;
+      _busy = true;
+    });
+    final LoopbackListener listener;
+    try {
+      listener = await LoopbackListener.open(_loopbackPages());
+    } on LoopbackError catch (e) {
+      if (mounted) setState(() => _busy = false);
+      _loopbackFailed('telegram sign-in', e);
+      return;
+    }
+    _loopback = listener;
+    // Верификатор и state — так же, как у Google (google_sign_in.dart): случайные, только в памяти этого окна.
+    final a = GoogleAttempts().start(GooglePurpose.signIn);
+    try {
+      final start = await s.api.telegramAppStart(
+        challenge: a.challenge,
+        state: a.state,
+        redirectUri: listener.redirectUri,
+      );
+      s.log.info(
+        'telegram sign-in: opening the cabinet bridge in the browser, the answer comes back to the loopback of the app ($start)',
+      );
+      if (mounted) setState(() => _step = _Step.telegram);
+      await s.platform.openInBrowser(start.url);
+    } on ApiException catch (e) {
+      listener.cancel();
+      _loopback = null;
+      _fail(e);
+      if (mounted) setState(() => _step = _Step.email);
+      return;
+    } on PlatformCommandError catch (e) {
+      listener.cancel();
+      _loopback = null;
+      if (mounted) {
+        setState(() {
+          _step = _Step.email;
+          _error = actionErrorText(AppLocalizations.of(context), e);
+        });
+      }
+      return;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+    final Map<String, String> q;
+    try {
+      q = await listener.next();
+    } on LoopbackError catch (e) {
+      _loopbackFailed('telegram sign-in', e);
+      return;
+    }
+    _loopback = null;
+    if (!mounted) return;
+    final l = AppLocalizations.of(context);
+    final code = q['code'];
+    if (code == null || code.isEmpty || q['state'] != a.state) {
+      s.log.warn(
+        'telegram answer on the loopback without a code or with a foreign state: refused',
+      );
+      setState(() {
+        _step = _Step.email;
+        _error = l.signInTelegramStateMismatch;
+      });
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      await _result(
+        await s.api.telegramAppFinish(code: code, verifier: a.verifier),
+      );
+    } on ApiException catch (e) {
+      _fail(e);
+      if (mounted) setState(() => _step = _Step.email);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -479,6 +670,8 @@ class _SignInScreenState extends State<SignInScreen>
         feedBody: p.feed,
         apiEndpoints: p.apiEndpoints,
         subEndpoints: p.subEndpoints,
+        feedSignature: p.feedSignature,
+        expiresAt: p.expiresAt,
       );
       adopted = true;
       await s.bootstrap.finish();
@@ -520,6 +713,7 @@ class _SignInScreenState extends State<SignInScreen>
       _package.clear();
     }
     _botPoll?.cancel();
+    _loopback?.cancel();
     if (_step == _Step.google) {
       s.google.cancel();
       s.log.info('google sign-in cancelled');
@@ -544,6 +738,9 @@ class _SignInScreenState extends State<SignInScreen>
     final google = s.account.config?.google;
     final googleOn =
         google != null && (google.available || google.reason == 'other_origin');
+    // Ответы Telegram-виджета и Google приходят ссылкой App Link кабинета, а без неё (Windows, docs/08, «Вход на
+    // Windows») — на loopback приложения; вход через Telegram-бота (опрос) — запасной путь на обеих платформах.
+    final appLinks = s.platform.features.appLinks;
     return Scaffold(
       appBar: AppBar(title: Text(l.signInTitle)),
       body: ListView(
@@ -552,6 +749,9 @@ class _SignInScreenState extends State<SignInScreen>
           UpdateBanner(services: s),
           // Резервный адрес: мост Telegram и App Links — только на основном (кабинет), об этом — пометка.
           ApiRouteNote(services: s, browserHint: telegramOn),
+          // Windows: VPN этого компьютера — у другого пользователя Windows; когда его kill switch держит без туннеля,
+          // интернета для входа нет — «Отключить» здесь же (other_owner_card.dart).
+          OtherOwnerCard(services: s),
           ...switch (_step) {
             _Step.email => [
               TextField(
@@ -693,7 +893,11 @@ class _SignInScreenState extends State<SignInScreen>
             if (telegramOn) ...[
               OutlinedButton(
                 key: const Key('telegram'),
-                onPressed: _busy ? null : _telegram,
+                onPressed: _busy
+                    ? null
+                    : appLinks
+                    ? _telegram
+                    : _telegramLoopback,
                 child: Text(l.signInWithTelegram),
               ),
               const SizedBox(height: 4),

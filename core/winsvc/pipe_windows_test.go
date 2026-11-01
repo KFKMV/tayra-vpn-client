@@ -17,6 +17,8 @@ import (
 
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/ipc/namedpipe"
+
+	"github.com/kfkmv/android-vpn-client/core/service"
 )
 
 var pipeSeq atomic.Int64
@@ -25,13 +27,15 @@ var pipeSeq atomic.Int64
 func testPipes(t *testing.T, verify func(ClientIdentity) error) (PipeNames, *memLog) {
 	t.Helper()
 	l := &memLog{}
-	srv, err := NewServer(ServerOptions{Log: l, Build: "test", HelloTimeout: 5 * time.Second})
+	srv, err := NewServer(ServerOptions{Log: l, Build: "test", HelloTimeout: 5 * time.Second, Access: NewOwner(&service.MemStore{}, l)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	base := fmt.Sprintf(`\\.\pipe\TayraVpnTest-%d-%d`, os.Getpid(), pipeSeq.Add(1))
 	names := PipeNames{Cmd: base + `\cmd`, Events: base + `\events`}
-	p, err := ListenPipes(srv, names, l, verify, func() any { return srv.Status() })
+	p, err := ListenPipes(srv, names, l, func(id ClientIdentity) (Caller, error) {
+		return Caller{User: id.TokenUser, Session: id.ProcessSession}, verify(id)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,6 +142,51 @@ func TestPipeHelloStatus(t *testing.T) {
 	t.Logf("client session %d; session user: %q (error: %v)", id.ProcessSession, id.SessionUser, id.SessionUserErr)
 }
 
+// TestToolPipe — канал команды администратора (openToolPipe, tayra-service.exe set-device/connect/status): уровень
+// «идентификация», как у интерфейса, и срок ожидания ставится (асинхронный дескриптор; у синхронного SetDeadline —
+// «file type does not support deadline»), hello и status проходят, просроченный срок обрывает чтение.
+func TestToolPipe(t *testing.T) {
+	var mu sync.Mutex
+	var got ClientIdentity
+	names, _ := testPipes(t, func(id ClientIdentity) error {
+		mu.Lock()
+		got = id
+		mu.Unlock()
+		return nil
+	})
+	f, h, err := openToolPipe(names.Cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() }) // конец теста: сервер мог уже закрыть канал
+	var server uint32
+	if err := windows.GetNamedPipeServerProcessId(h, &server); err != nil || server != uint32(os.Getpid()) {
+		t.Fatalf("pipe server pid %d, %v; want %d", server, err, os.Getpid())
+	}
+	if err := f.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	if _, err := toolRound(f, 1, MethodHello, HelloParams{Protocol: ProtocolVersion, Build: "test"}); err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+	if _, err := toolRound(f, 2, MethodStatus, nil); err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	mu.Lock()
+	level := got.Level
+	mu.Unlock()
+	if level != LevelIdentification {
+		t.Fatalf("level %v, want identification", level)
+	}
+	// Срок истёк — чтение без ответа сервера обрывается ошибкой, а не висит.
+	if err := f.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadFrame(f); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("read past the deadline: %v, want os.ErrDeadlineExceeded", err)
+	}
+}
+
 // TestPipeAnonymousClientRejected — клиент с SECURITY_ANONYMOUS (так открывает канал namedpipe.Dial): служба не может
 // узнать пользователя — ipc_client_rejected.
 func TestPipeAnonymousClientRejected(t *testing.T) {
@@ -186,11 +235,11 @@ func TestPipeAnonymousClientRejected(t *testing.T) {
 // чужой процесс не подменит канал службы.
 func TestPipeFirstInstance(t *testing.T) {
 	names, l := testPipes(t, func(ClientIdentity) error { return nil })
-	srv, err := NewServer(ServerOptions{Log: l, Build: "test", HelloTimeout: time.Second})
+	srv, err := NewServer(ServerOptions{Log: l, Build: "test", HelloTimeout: time.Second, Access: NewOwner(&service.MemStore{}, l)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := ListenPipes(srv, names, l, func(ClientIdentity) error { return nil }, func() any { return nil })
+	p, err := ListenPipes(srv, names, l, func(ClientIdentity) (Caller, error) { return Caller{}, nil })
 	if err == nil {
 		p.Close() // тест уже падает
 		t.Fatal("second listener on the same pipe name was created")

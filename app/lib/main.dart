@@ -20,6 +20,7 @@ import 'src/log.dart';
 import 'src/platform/direct_http.dart';
 import 'src/platform/platform.dart';
 import 'src/platform/windows/pipe_vpn_bridge.dart';
+import 'src/platform/windows/windows_platform.dart';
 import 'src/reports/block_report_queue.dart';
 import 'src/session_store.dart';
 import 'src/settings/local_settings.dart';
@@ -80,7 +81,7 @@ void _watchStalls(AppServices s) {
 
 Future<AppServices> _startServices(AppLog log) async {
   final config = AppConfig.fromEnvironment(log);
-  final updateConfig = UpdateConfig.fromEnvironment(log);
+  final updateConfig = _updateConfig(log);
   final prefs = SharedPreferencesAsync();
   final settings = await LocalSettingsStore.open(
     PrefsSettingsBackend(prefs),
@@ -124,7 +125,8 @@ Future<AppServices> _startServices(AppLog log) async {
     version: appVersionName,
     build: appVersionCode,
   );
-  final vpn = VpnController(_vpnBridge(log), log);
+  final bridge = _vpnBridge(log);
+  final vpn = VpnController(bridge, log);
   // Запасной путь мимо VPN (docs/07, «API мимо VPN»): только пока VPN поднят и путь включён в сборке
   // (`TAYRA_API_DIRECT_FALLBACK`). Без VPN запросы и так идут напрямую.
   final direct = DirectRoute(
@@ -140,7 +142,10 @@ Future<AppServices> _startServices(AppLog log) async {
     sessionToken: () => services.sessionToken,
     direct: direct,
   );
-  final platform = AndroidPlatform(log);
+  final PlatformBridge platform = switch (bridge) {
+    final PipeVpnBridge pipe => WindowsPlatform(log, pipe),
+    _ => AndroidPlatform(log),
+  };
   final update = UpdateNotice(log);
   api.onClientUpdate = update.report;
   final account = AccountController(
@@ -186,11 +191,20 @@ Future<AppServices> _startServices(AppLog log) async {
     sessionToken: token,
   );
   await vpn.start();
-  // Настройки службы (`vpn_checks_while_asleep`, `log_retention_days`) — ей сейчас и при каждом изменении; подписка живёт, пока живёт
-  // приложение.
-  vpn.syncServiceSettings(settings);
-  // Старая запись Keystore — в фоне: первый кадр её не ждёт (ошибки она пишет в журнал сама).
-  unawaited(_dropLegacyFeedCache(log));
+  if (platform.features.serviceSettings) {
+    // Настройки службы (`vpn_checks_while_asleep`, `log_retention_days`) — ей сейчас и при каждом изменении; подписка
+    // живёт, пока живёт приложение.
+    vpn.syncServiceSettings(settings);
+    // Старая запись Keystore — в фоне: первый кадр её не ждёт (ошибки она пишет в журнал сама).
+    unawaited(_dropLegacyFeedCache(log));
+  } else {
+    // Windows: локальные настройки службы — все про службу Android (сон, уведомление, постоянная VPN, включение
+    // телефона); у службы Windows своих настроек пока нет (docs/08, «Интерфейс на Windows»). Ленты в хранилище
+    // интерфейса Windows не было никогда — старую запись чистить незачем.
+    log.info(
+      'vpn service settings: android only, the windows service has none yet; nothing is sent',
+    );
+  }
   // Проверка обновлений — в фоне: запуск её не ждёт, отказ — код на экране и строка в журнале (VPN не затрагивается).
   unawaited(
     services.updates.start().catchError(
@@ -216,6 +230,18 @@ Future<AppServices> _startServices(AppLog log) async {
 /// Платформа в `User-Agent` (`TayraAndroid/…` или `TayraWindows/…`, панель различает их) и ключ минимальной сборки
 /// в `GET /v1/config` (`min_client_versions.android` или `.windows`): сборка Windows не сравнивается с номером Android.
 final _platformName = Platform.isWindows ? 'Windows' : 'Android';
+
+/// Обновления по подписанному списку версий — APK Android (docs/07, «Обновления»). На Windows — подписанный updater и
+/// свой список версий (W4): до него обновления выключены явно, строкой журнала, а не ключами сборки.
+UpdateConfig _updateConfig(AppLog log) {
+  if (Platform.isWindows) {
+    log.warn(
+      'update config: android apk updates are not for windows; windows updates come with the signed updater (W4)',
+    );
+    return UpdateConfig(keys: const [], mirror: null);
+  }
+  return UpdateConfig.fromEnvironment(log);
+}
 
 /// Мост к VPN-службе: на Windows — именованный канал службы TayraVpn (docs/08-windows-architecture.md), иначе —
 /// Pigeon к службе Android. Выбор — в журнале.

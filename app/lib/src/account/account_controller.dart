@@ -355,10 +355,11 @@ class AccountController extends ChangeNotifier {
           !listEquals(subsBefore, api.subEndpoints?.received)) {
         await _syncSource();
       }
-      final min = config!.minClientVersions['android'];
+      final platformName = platform.features.name;
+      final min = config!.minClientVersions[platformName];
       log.info(
         'client config: telegram sign-in ${config!.telegram.available ? 'on' : 'off (${config!.telegram.reason})'}, '
-        'min android build ${min ?? 'none'}, support ${config!.supportContact == null ? 'not set' : 'set'}, '
+        'min $platformName build ${min ?? 'none'}, support ${config!.supportContact == null ? 'not set' : 'set'}, '
         'api addresses ${config!.apiEndpoints.length}, subscription addresses ${config!.subEndpoints.length}',
       );
       notifyListeners();
@@ -596,11 +597,20 @@ class AccountController extends ChangeNotifier {
   /// `GET /v1/config` (новые резервные домены доходят до приложения и так). Ленту служба проверяет и сохраняет как свою
   /// ([FeedService.handFeed], без ETag: следующий запрос по `config_url` получит полную ленту). Отказ службы —
   /// [VpnCommandError] вызывающему (вход не состоялся, ключ ожидающего входа остаётся).
+  ///
+  /// Windows ([PlatformFeatures.feedHandover] нет): служба ленту от интерфейса не принимает — только стартовую ленту с
+  /// подписью панели ([feedSignature], `feed.start`), которую проверяет ключом своей сборки сама (решение 01.11.2026,
+  /// docs/08, «Вход на Windows»). Отказ подписи или срока — [VpnCommandError] (вход не состоялся, как на Android). Подписи
+  /// нет (панель без `APP_BOOTSTRAP_FEED_KEY`) или в сборке службы нет ключа (`start_feed_off`) — запасной путь со строкой
+  /// журнала: вход без стартовой ленты, служба запросит ленту по адресу устройства сама; при недоступной панели
+  /// «Подключить» кончится `feed_missing`.
   Future<void> adoptBootstrap({
     required AppDeviceRecord record,
     required Uint8List feedBody,
     required List<Uri> apiEndpoints,
     required List<Uri> subEndpoints,
+    String? feedSignature,
+    DateTime? expiresAt,
   }) async {
     api.endpoints.setReceived(apiEndpoints);
     api.subEndpoints?.setReceived(subEndpoints);
@@ -612,6 +622,11 @@ class AccountController extends ChangeNotifier {
     // упаковка и есть.
     _installMarkedFor = null;
     await _syncSource();
+    if (!platform.features.feedHandover) {
+      await _handSignedStartFeed(record, feedBody, feedSignature, expiresAt);
+      notifyListeners();
+      return;
+    }
     final st = await feeds.handFeed(feedBody, null);
     await _applyServiceFeed();
     final code = st.errorCode;
@@ -626,6 +641,41 @@ class AccountController extends ChangeNotifier {
       'api addresses ${apiEndpoints.length}, subscription addresses ${subEndpoints.length}',
     );
     notifyListeners();
+  }
+
+  /// Стартовая лента службе, которая принимает только подписанную панелью (Windows, `feed.start`).
+  Future<void> _handSignedStartFeed(
+    AppDeviceRecord record,
+    Uint8List feedBody,
+    String? signature,
+    DateTime? expiresAt,
+  ) async {
+    final what = 'app device ${record.id} adopted from the bot sign-in package';
+    if (signature == null || expiresAt == null) {
+      log.warn(
+        '$what: the panel did not sign the start feed (APP_BOOTSTRAP_FEED_KEY is not set on the panel): it is not '
+        'handed to the ${platform.features.name} vpn service, the service fetches the feed by the device address itself',
+      );
+      return;
+    }
+    try {
+      final st = await feeds.handStartFeed(
+        feedBody,
+        expires: expiresAt.toUtc().millisecondsSinceEpoch ~/ 1000,
+        signature: signature,
+      );
+      await _applyServiceFeed();
+      log.info(
+        '$what: the start feed signed by the panel is taken by the vpn service '
+        '(${st.body?.length ?? 0} bytes)',
+      );
+    } on VpnCommandError catch (e) {
+      if (e.code != 'start_feed_off') rethrow;
+      log.warn(
+        '$what: this build of the vpn service has no panel key for the start feed (start_feed_off): the service '
+        'fetches the feed by the device address itself',
+      );
+    }
   }
 
   /// Устройства `app` аккаунта — для «Это устройство уже есть».
@@ -692,6 +742,13 @@ class AccountController extends ChangeNotifier {
   Future<bool> handFeedToService(String why) async {
     final d = device;
     if (d == null) return false;
+    if (!platform.features.feedHandover) {
+      // Служба Windows ленту от интерфейса не принимает (docs/08, «Канал»): запасного пути нет, отказ — с кодом службы.
+      log.warn(
+        'the vpn service has no feed ($why): the ${platform.features.name} service takes no feed from the interface',
+      );
+      return false;
+    }
     log.warn(
       'the vpn service has no feed ($why): the interface fetches it with its own API client and hands it over',
     );

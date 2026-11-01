@@ -12,6 +12,7 @@ import (
 
 	"github.com/kfkmv/android-vpn-client/core/coreerr"
 	"github.com/kfkmv/android-vpn-client/core/coreinfo"
+	"github.com/kfkmv/android-vpn-client/core/service"
 )
 
 type memLog struct {
@@ -34,7 +35,7 @@ func (l *memLog) text() string {
 func newTestServer(t *testing.T) (*Server, *memLog) {
 	t.Helper()
 	l := &memLog{}
-	s, err := NewServer(ServerOptions{Log: l, Build: "test-build", HelloTimeout: time.Second})
+	s, err := NewServer(ServerOptions{Log: l, Build: "test-build", HelloTimeout: time.Second, Access: NewOwner(&service.MemStore{}, l)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,6 +87,17 @@ func (c *client) recv() Response {
 	return r
 }
 
+// call — запрос и ответ на него.
+func (c *client) call(method string, params any) Response {
+	c.t.Helper()
+	id := c.send(method, params)
+	r := c.recv()
+	if r.ID != id {
+		c.t.Fatalf("%s: response id %d, want %d", method, r.ID, id)
+	}
+	return r
+}
+
 func (c *client) hello() HelloResult {
 	c.t.Helper()
 	id := c.send(MethodHello, HelloParams{Protocol: ProtocolVersion, Build: "0.1.20+21"})
@@ -110,7 +122,16 @@ func serveCmd(t *testing.T, s *Server, verify VerifyFunc) (*client, <-chan error
 	return &client{t: t, c: b}, done
 }
 
-func accept() error { return nil }
+// Пользователи Windows в тестах: владелец устройства и второй пользователь того же компьютера.
+const (
+	userOwner = "S-1-5-21-1-2-3-1001"
+	userOther = "S-1-5-21-1-2-3-1002"
+)
+
+func accept() (Caller, error) { return Caller{User: userOwner, Session: 1}, nil }
+
+// acceptAs — клиент принят как c.
+func acceptAs(c Caller) VerifyFunc { return func() (Caller, error) { return c, nil } }
 
 func wait(t *testing.T, done <-chan error) error {
 	t.Helper()
@@ -145,7 +166,7 @@ func TestHelloAndStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.State != StateDisconnected || st.Core != coreinfo.Version || st.Protocol != ProtocolVersion || len(st.Engines) != len(want) {
+	if st.State != service.StateDisconnected || st.Core != coreinfo.Version || st.Protocol != ProtocolVersion || len(st.Engines) != len(want) {
 		t.Fatalf("status %+v", st)
 	}
 	for i, e := range st.Engines {
@@ -182,7 +203,9 @@ func TestVersionMismatch(t *testing.T) {
 // в ошибке ServeCmd для журнала службы, соединение закрыто. Проверка — после первого кадра, до разбора hello.
 func TestClientRejected(t *testing.T) {
 	s, _ := newTestServer(t)
-	c, done := serveCmd(t, s, func() error { return errors.New("client image \"evil.exe\" is not C:\\Tayra\\Tayra.exe") })
+	c, done := serveCmd(t, s, func() (Caller, error) {
+		return Caller{}, errors.New("client image \"evil.exe\" is not C:\\Tayra\\Tayra.exe")
+	})
 	c.send(MethodHello, HelloParams{Protocol: ProtocolVersion, Build: "x"})
 	r := c.recv()
 	if r.Error == nil || r.Error.Code != CodeClientRejected || r.Result != nil || strings.Contains(r.Error.Message, "test-build") {
@@ -261,7 +284,7 @@ func TestHelloStrict(t *testing.T) {
 // TestHelloTimeout — нет первого кадра за HelloTimeout — соединение закрыто с причиной.
 func TestHelloTimeout(t *testing.T) {
 	l := &memLog{}
-	s, err := NewServer(ServerOptions{Log: l, Build: "b", HelloTimeout: 50 * time.Millisecond})
+	s, err := NewServer(ServerOptions{Log: l, Build: "b", HelloTimeout: 50 * time.Millisecond, Access: NewOwner(&service.MemStore{}, l)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +342,7 @@ func TestEvents(t *testing.T) {
 	s, _ := newTestServer(t)
 	a, b := net.Pipe()
 	done := make(chan error, 1)
-	go func() { done <- s.ServeEvents(context.Background(), a, accept, func() any { return s.Status() }) }()
+	go func() { done <- s.ServeEvents(context.Background(), a, accept) }()
 	c := &client{t: t, c: b}
 	c.hello()
 	readEvent := func() Event {
@@ -365,4 +388,62 @@ func TestCancelClosesConnection(t *testing.T) {
 	c.hello()
 	cancel()
 	wait(t, done) // важно, что ServeCmd вышел; ошибка чтения закрытого соединения ожидаема
+}
+
+// methodsRunner — туннель службы для теста методов (туннеля нет, подключаться не нужно).
+type methodsRunner struct{}
+
+func (methodsRunner) Start(context.Context, []byte, string) error {
+	return errors.New("not in this test")
+}
+func (methodsRunner) Select(string) error                 { return nil }
+func (methodsRunner) Probe(context.Context, string) error { return nil }
+func (methodsRunner) Stop(bool) error                     { return nil }
+func (methodsRunner) Leftover() (bool, error)             { return false, nil }
+func (methodsRunner) NetworkUp() bool                     { return true }
+
+// TestVPNMethods — команды канала: device.set проверяет адрес (код службы feed_source_invalid, адреса в ответе нет),
+// status говорит, что адрес есть (сам адрес — нет), connect без ленты кончается отказом с кодом в status, wg.key отдаёт
+// открытый ключ, незнакомое поле параметров — ipc_frame_invalid.
+func TestVPNMethods(t *testing.T) {
+	s, l := newTestServer(t)
+	m := service.New(service.Defaults(), l, &service.MemStore{}, service.Fetcher{}, methodsRunner{}, nil)
+	s.SetVPN(m.Status)
+	registerMethods(s, methodDeps{machine: m, keys: service.NewWGKeys(&service.MemStore{}, l), owner: s.access.(*Owner),
+		ids: NewDeviceIDs(&service.MemStore{}, l, func() (string, error) { return "", nil }), logs: fakeLogs{},
+		store: &service.MemStore{}, log: l})
+	go m.Run()
+	t.Cleanup(m.Close)
+	c, _ := serveCmd(t, s, accept)
+	c.hello()
+	r := c.call(MethodDeviceSet, map[string]any{"feed_url": "http://panel.example/sub/secret/native"})
+	if r.Error == nil || r.Error.Code != service.CodeFeedSourceInvalid || strings.Contains(r.Error.Message, "secret") {
+		t.Fatalf("bad feed url: %+v", r.Error)
+	}
+	if r := c.call(MethodDeviceSet, map[string]any{"feed_url": "https://panel.example/sub/secret/native", "x": 1}); r.Error == nil || r.Error.Code != CodeFrameInvalid {
+		t.Fatalf("unknown field: %+v", r.Error)
+	}
+	if r := c.call(MethodDeviceSet, map[string]any{"feed_url": "https://panel.example/sub/secret/native"}); r.Error != nil {
+		t.Fatalf("device.set: %+v", r.Error)
+	}
+	r = c.call(MethodStatus, nil)
+	if !strings.Contains(string(r.Result), `"feed_source":true`) || strings.Contains(string(r.Result), "secret") {
+		t.Fatalf("status: %s", r.Result)
+	}
+	if r := c.call(MethodWGKey, map[string]any{"rotate": false}); r.Error != nil || !strings.Contains(string(r.Result), `"public_key":"`) {
+		t.Fatalf("wg.key: %s %+v", r.Result, r.Error)
+	}
+	if r := c.call(MethodDeviceClear, nil); r.Error != nil {
+		t.Fatalf("device.clear: %+v", r.Error)
+	}
+	if r := c.call(MethodConnect, nil); r.Error != nil {
+		t.Fatalf("connect: %+v", r.Error)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for m.Status().ErrorCode != service.CodeFeedSourceMissing && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if st := m.Status(); st.State != service.StateFailed || st.ErrorCode != service.CodeFeedSourceMissing {
+		t.Fatalf("connect without a source: %+v", st)
+	}
 }

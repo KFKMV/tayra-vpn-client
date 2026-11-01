@@ -7,10 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"sync"
+	"time"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -18,6 +21,9 @@ import (
 
 	"github.com/kfkmv/android-vpn-client/core/engine"
 	"github.com/kfkmv/android-vpn-client/core/redact"
+	"github.com/kfkmv/android-vpn-client/core/service"
+	"github.com/kfkmv/android-vpn-client/core/winnet"
+	"github.com/kfkmv/android-vpn-client/core/winsvc/firewall"
 )
 
 // Коды выхода службы для SCM (service-specific): причина — в журнале службы и в журнале событий Windows «Приложение»
@@ -46,47 +52,138 @@ func ConsoleDataDir() (string, error) {
 	return filepath.Join(la, "TayraServiceConsole"), nil
 }
 
-// running — запущенная служба: журнал, сервер протокола и каналы.
+// running — запущенная служба: журнал, автомат VPN, туннель с kill switch, сервер протокола и каналы.
 type running struct {
-	log   *FileLog
-	pipes *Pipes
+	log     *FileLog
+	pipes   *Pipes
+	machine *service.Machine
+	run     *runner
+	stopNet func()
 }
 
-// start — папка данных с ACL, журнал (значения по умолчанию — первыми строками), сервер протокола, каналы.
+// start — папка данных с ACL, журнал (значения по умолчанию — первыми строками), монитор сети, kill switch, автомат VPN,
+// сервер протокола, каналы; затем сверка kill switch от прошлого запуска (service.Machine.Restore).
 func start(cfg Config, sddl string, echo io.Writer) (*running, error) {
-	if err := EnsureDataDir(cfg.DataDir, sddl, "state", "log"); err != nil {
+	if err := EnsureDataDir(cfg.DataDir, sddl, "state", "log", "cache"); err != nil {
 		return nil, err
 	}
-	l, err := OpenLog(cfg.LogDir(), cfg.LogMaxBytes, cfg.LogKeep, echo)
+	// Срок хранения журнала — из state\ до открытия журнала: режим журнала (память или диск) известен с первой строки.
+	store := dpapiStore{dir: cfg.StateDir()}
+	l, err := OpenLog(cfg.LogDir(), cfg.LogMaxBytes, cfg.LogKeep, LoadLogRetention(store), echo)
 	if err != nil {
 		return nil, err
 	}
-	for _, line := range cfg.LogLines() {
+	vcfg := service.Defaults()
+	for _, line := range append(cfg.LogLines(), vcfg.LogLines()...) {
 		l.Log(engine.LevelInfo, line)
 	}
-	srv, err := NewServer(ServerOptions{Log: l, Build: Build, Signed: false, HelloTimeout: cfg.HelloTimeout})
+	// Ключи подписи стартовой ленты — из сборки; неверный ключ — функция выключена со строкой ошибки (сборка без
+	// проверенной переменной START_FEED_PUBKEYS не должна выходить: её проверяет windows.yml).
+	feedKeys, kerr := ParseStartFeedKeys(StartFeedPubKeys)
+	if kerr != nil {
+		l.Log(engine.LevelError, "start feed keys of this build are invalid, feed.start is off: "+kerr.Error())
+		feedKeys = nil
+	}
+	l.Log(engine.LevelInfo, feedKeys.LogLine())
+	owner := NewOwner(store, l)
+	srv, err := NewServer(ServerOptions{Log: l, Build: Build, Signed: false, HelloTimeout: cfg.HelloTimeout, Access: owner})
 	if err != nil {
 		return nil, errors.Join(err, l.Close())
 	}
-	status := func() any { return srv.Status() }
-	policy := ClientPolicy{Image: cfg.ClientImage}
-	p, err := ListenPipes(srv, DefaultPipes, l, policy.Check, status)
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("executable: %w", err), l.Close())
+	}
+	keys := service.NewWGKeys(store, l)
+	r := &runner{log: l, keys: keys, cacheDir: cfg.CacheDir(), dns: cfg.TunnelDNS, probeURL: vcfg.ProbeURL}
+	// Монитор сети и WFP не открылись — служба всё равно стартует (интерфейс видит состояние и причину), а «Подключить»
+	// отказывает с кодом network_unavailable / kill_switch_failed: без них подключение без утечек невозможно.
+	if r.mon, r.monErr = winnet.NewMonitor(l); r.monErr != nil {
+		l.Log(engine.LevelError, "network monitor is not started (connect will fail with network_unavailable): "+redact.Line(r.monErr.Error()))
+	} else {
+		r.prot = winnet.NewProtector(r.mon, l)
+	}
+	if r.fw, r.fwErr = firewall.Open(exe); r.fwErr != nil {
+		l.Log(engine.LevelError, "wfp is not opened (connect will fail with kill_switch_failed): "+redact.Line(r.fwErr.Error()))
+	} else {
+		l.Log(engine.LevelInfo, "kill switch: wfp session opened, service sockets matched by "+r.fw.Who)
+	}
+	fetch := service.Fetcher{Client: &http.Client{Timeout: service.FeedTimeout}, UserAgent: "TayraWindows/" + Build}
+	m := service.New(vcfg, l, store, fetch, r, func(st service.Status) {
+		if err := srv.PublishStatus(st); err != nil {
+			l.Log(engine.LevelError, "events: "+err.Error())
+		}
+	})
+	srv.SetVPN(m.Status)
+	owner.WatchKillSwitch(func() string { return m.Status().KillSwitch })
+	registerMethods(srv, methodDeps{machine: m, keys: keys, owner: owner, ids: NewDeviceIDs(store, l, machineModel), logs: l,
+		store: store, feeds: feedKeys, log: l})
+	go m.Run()
+	stopNet := func() {}
+	if r.mon != nil {
+		stopNet = watchNetwork(r.mon, m)
+	}
+	policy := ClientPolicy{Image: cfg.ClientImage, Tool: exe}
+	p, err := ListenPipes(srv, DefaultPipes, l, policy.Accept)
 	if err != nil {
 		l.Log(engine.LevelError, "ipc: "+err.Error())
+		stopNet()
+		m.Close()
+		r.shutdown()
 		return nil, errors.Join(err, l.Close())
 	}
+	if err := m.Restore(); err != nil {
+		l.Log(engine.LevelError, "vpn restore: "+err.Error())
+	}
 	l.Log(engine.LevelInfo, "service started")
-	return &running{log: l, pipes: p}, nil
+	return &running{log: l, pipes: p, machine: m, run: r, stopNet: stopNet}, nil
+}
+
+// watchNetwork — смена сети мимо туннеля → переподключение по автомату (события идут пачкой: пауза 1 с после
+// последнего, затем одна проверка).
+func watchNetwork(mon *winnet.Monitor, m *service.Machine) func() {
+	var mu sync.Mutex
+	var t *time.Timer
+	cancel := mon.OnChange(func(winnet.Interface, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if t != nil {
+			t.Stop()
+		}
+		t = time.AfterFunc(time.Second, func() {
+			if err := m.NetworkChanged("network changed"); err != nil {
+				mon.Log(engine.LevelError, "network change is not handled: "+err.Error())
+			}
+		})
+	})
+	return func() {
+		cancel()
+		mu.Lock()
+		if t != nil {
+			t.Stop()
+		}
+		mu.Unlock()
+	}
 }
 
 func (r *running) stop(reason string) error {
 	r.log.Log(engine.LevelInfo, "service stopping: "+reason)
+	r.stopNet()
 	err := r.pipes.Close()
 	if err != nil {
 		r.log.Log(engine.LevelWarn, "ipc close: "+err.Error())
 	}
+	r.machine.Close()
+	r.run.shutdown()
 	r.log.Log(engine.LevelInfo, "service stopped")
 	return errors.Join(err, r.log.Close())
+}
+
+// resume — Windows проснулась: переподключение по автомату.
+func (r *running) resume(what string) {
+	if err := r.machine.NetworkChanged(what); err != nil {
+		r.log.Log(engine.LevelError, "resume is not handled: "+err.Error())
+	}
 }
 
 // RunService — служба под SCM (svc.Run).
@@ -96,8 +193,10 @@ func RunService() error {
 
 type handler struct{}
 
-// Execute — обработчик SCM: Stop и Shutdown останавливают службу; PowerEvent и SessionChange в W0 — только строка
-// журнала (переподключение после сна и смена пользователя — W1–W2).
+// Execute — обработчик SCM: Stop и Shutdown останавливают службу (VPN не отключается: kill switch держит до возвращения
+// службы, docs/08); PowerEvent — пробуждение ведёт к переподключению; SessionChange — строка журнала: VPN компьютера
+// при выходе, блокировке и смене пользователя Windows продолжает работать (docs/08, «Владелец устройства и другие
+// пользователи Windows»).
 func (h *handler) Execute(_ []string, r <-chan svc.ChangeRequest, s chan<- svc.Status) (specific bool, code uint32) {
 	s <- svc.Status{State: svc.StartPending}
 	exe, err := os.Executable()
@@ -143,8 +242,15 @@ func (h *handler) Execute(_ []string, r <-chan svc.ChangeRequest, s chan<- svc.S
 			return false, 0
 		case svc.PowerEvent:
 			run.log.Log(engine.LevelInfo, "power event: "+powerEventName(c.EventType))
+			// Пробуждение (PBT_APMRESUMEAUTOMATIC приходит всегда, PBT_APMRESUMESUSPEND — если пользователь за компьютером):
+			// проверка подключения; второе событие автомат проглотит как «уже переподключается».
+			if c.EventType == pbtAPMRESUMEAUTOMATIC || c.EventType == pbtAPMRESUMESUSPEND {
+				run.resume("resume after sleep")
+			}
 		case svc.SessionChange:
-			run.log.Log(engine.LevelInfo, "session change: "+sessionChangeText(c))
+			// Решение W2: VPN — для всего компьютера; выход владельца, блокировка и быстрая смена пользователя его не
+			// отключают (kill switch и туннель остаются, пока владелец не нажмёт «Отключить»).
+			run.log.Log(engine.LevelInfo, "session change: "+sessionChangeText(c)+"; the vpn of this computer keeps its state")
 		default:
 			run.log.Log(engine.LevelWarn, fmt.Sprintf("unexpected control request %d", c.Cmd))
 		}
@@ -231,7 +337,7 @@ func sessionChangeText(c svc.ChangeRequest) string {
 		name = fmt.Sprintf("event %d", c.EventType)
 	}
 	// Номер сессии (EventData → WTSSESSION_NOTIFICATION) не читается: svc передаёт запрос в канал и сразу отвечает SCM,
-	// и к моменту чтения здесь память события уже может быть освобождена. Сессии службе нужны в W1–W2 — она спросит их
-	// сама (WTSEnumerateSessions).
+	// и к моменту чтения здесь память события уже может быть освобождена. Службе он и не нужен: на смену сессии она
+	// ничего не меняет, а пользователя каждого клиента узнаёт из его токена (identity_windows.go).
 	return name
 }

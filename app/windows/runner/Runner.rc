@@ -89,11 +89,11 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "Tayra Digital" "\0"
+            VALUE "CompanyName", "Tayra Digital LLP" "\0"
             VALUE "FileDescription", "Tayra VPN" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "Tayra" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 Tayra Digital" "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 Tayra Digital LLP" "\0"
             VALUE "OriginalFilename", "Tayra.exe" "\0"
             VALUE "ProductName", "Tayra VPN" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"

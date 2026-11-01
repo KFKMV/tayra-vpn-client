@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -123,7 +124,8 @@ func ipv6(e *entry) bool {
 	return e.node.ExitIPv6 && (e.ep.Peer == nil || e.ep.Peer.IPv6)
 }
 
-// Start — туннель по дескриптору TUN службы fd (план — Plan той же ленты). Каждый вход ленты — со статусом: те, что
+// Start — туннель по дескриптору TUN службы fd (план — Plan той же ленты; на Windows fd — 0: TUN создаёт sing-box,
+// platformSpec). Каждый вход ленты — со статусом: те, что
 // эта сборка может запустить и чей адрес разрешился, попадают в выбор (Select, Probe); остальные — в Status с кодом
 // и строкой журнала. Ошибка — выбранного входа нет среди запущенных или sing-box не запустился.
 func Start(ctx context.Context, fd int, feed []byte, o Options, p Platform) (*Tunnel, error) {
@@ -149,7 +151,7 @@ func Start(ctx context.Context, fd int, feed []byte, o Options, p Platform) (*Tu
 	default:
 		return nil, coreerr.New(coreerr.TunnelOptionsInvalid, "log level %q", o.LogLevel)
 	}
-	if o.CacheDir == "" || o.Endpoint == "" || o.OwnPackage == "" {
+	if o.CacheDir == "" || o.Endpoint == "" || (ownPackageRequired && o.OwnPackage == "") {
 		return nil, coreerr.New(coreerr.TunnelOptionsInvalid, "cache dir, endpoint and own package are required")
 	}
 	reg, err := Registry()
@@ -235,6 +237,10 @@ func Start(ctx context.Context, fd int, feed []byte, o Options, p Platform) (*Tu
 	t.spec.Routing, t.spec.TunnelNets, t.spec.CacheDir, t.spec.LogLevel = f.Config.Settings.Routing, nets, o.CacheDir, o.LogLevel
 	t.spec.Blocked = f.Config.Settings.Routing.Apps.BlockedApps()
 	t.spec.Direct, t.spec.LANBypass = directApps(f.Config.Settings.Routing.Apps, o.OwnPackage), f.Config.Settings.LANBypass
+	if err := platformSpec(&t.spec, f, p); err != nil {
+		closeErr := t.closeOutbounds()
+		return nil, errors.Join(err, closeErr)
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if err := t.startBox(ctx, sel); err != nil {
@@ -522,6 +528,20 @@ func roundTrip(ctx context.Context, rt http.RoundTripper, key, rawURL string) (P
 		return r, coreerr.New(coreerr.ProbeFailed, "probe %s: HTTP status %s", key, strconv.Itoa(resp.StatusCode))
 	}
 	return r, nil
+}
+
+// Servers — адреса входов, запущенных в туннеле (разрешённые при запуске), без повторов: к ним и только к ним kill switch
+// службы Windows пускает её сокеты мимо TUN (core/winsvc/firewall). Наружу (журнал, интерфейс) не отдаются.
+func (t *Tunnel) Servers() []netip.AddrPort {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out []netip.AddrPort
+	for _, e := range t.entries {
+		if e.out != nil && e.server.IsValid() && !slices.Contains(out, e.server) {
+			out = append(out, e.server)
+		}
+	}
+	return out
 }
 
 // Status — состояние туннеля без адресов, ключей и UUID.

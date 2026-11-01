@@ -6,7 +6,9 @@ import 'package:tayra_api/tayra_api.dart';
 import '../../l10n/app_localizations.dart';
 import '../account/account_controller.dart';
 import '../app.dart';
+import '../vpn/vpn_controller.dart';
 import '../widgets/common.dart';
+import '../widgets/other_owner_card.dart';
 import 'subscription_screen.dart';
 
 /// После входа, пока у телефона нет устройства `app`: пробный период (один на устройство — `ANDROID_ID`), затем
@@ -201,115 +203,128 @@ class _SetupScreenState extends State<SetupScreen> {
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
-          : ListView(
-              padding: screenPadding(context, const EdgeInsets.all(24)),
-              children: [
-                UpdateBanner(services: s),
-                if (_loadError != null) ...[
-                  ErrorText(_loadError!),
-                  OutlinedButton(onPressed: _load, child: Text(l.actionRetry)),
-                ] else if (a.vpnBlocked)
-                  NoticeCard(text: l.errorsVpnSuspended, critical: true)
-                else if (sub != null && !sub.active) ...[
-                  Text(
-                    sub.status == SubscriptionView.statusExpired
-                        ? l.setupExpired
-                        : l.setupNoSubscription,
-                    key: const Key('no-subscription'),
-                  ),
-                  const SizedBox(height: 16),
-                  if (sub.trial.available)
-                    FilledButton(
-                      key: const Key('start-trial'),
-                      onPressed: _busy ? null : _trial,
-                      child: Text(l.setupStartTrial),
-                    )
-                  else
+          : ValueListenableBuilder(
+              valueListenable: s.vpn.owner,
+              builder: (context, owner, _) => ListView(
+                padding: screenPadding(context, const EdgeInsets.all(24)),
+                children: [
+                  UpdateBanner(services: s),
+                  // Windows: VPN компьютера уже настроил другой пользователь Windows — устройство и пробный период здесь не
+                  // заводятся (одно устройство на компьютер, docs/08, «Владелец устройства и другие пользователи Windows»).
+                  if (owner == VpnOwner.other)
+                    OtherOwnerCard(services: s)
+                  else if (_loadError != null) ...[
+                    ErrorText(_loadError!),
+                    OutlinedButton(
+                      onPressed: _load,
+                      child: Text(l.actionRetry),
+                    ),
+                  ] else if (a.vpnBlocked)
+                    NoticeCard(text: l.errorsVpnSuspended, critical: true)
+                  else if (sub != null && !sub.active) ...[
                     Text(
-                      _trialReason(l, sub.trial.reason),
-                      key: const Key('trial-reason'),
+                      sub.status == SubscriptionView.statusExpired
+                          ? l.setupExpired
+                          : l.setupNoSubscription,
+                      key: const Key('no-subscription'),
                     ),
-                  const SizedBox(height: 8),
-                  OutlinedButton(
-                    key: const Key('choose-plan'),
-                    onPressed: _plans,
-                    child: Text(l.actionChoosePlan),
-                  ),
-                ] else ...[
-                  Text(
-                    l.setupDeviceTitle,
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                  const SizedBox(height: 8),
-                  TextField(
-                    key: const Key('device-name'),
-                    controller: _name,
-                    maxLength: 64,
-                    decoration: InputDecoration(
-                      labelText: l.setupDeviceNameLabel,
-                      helperText: l.setupDeviceNameHint,
+                    const SizedBox(height: 16),
+                    if (sub.trial.available)
+                      FilledButton(
+                        key: const Key('start-trial'),
+                        onPressed: _busy ? null : _trial,
+                        child: Text(l.setupStartTrial),
+                      )
+                    else
+                      Text(
+                        _trialReason(l, sub.trial.reason),
+                        key: const Key('trial-reason'),
+                      ),
+                    const SizedBox(height: 8),
+                    OutlinedButton(
+                      key: const Key('choose-plan'),
+                      onPressed: _plans,
+                      child: Text(l.actionChoosePlan),
                     ),
-                  ),
-                  const SizedBox(height: 8),
-                  FilledButton(
-                    key: const Key('add-device'),
-                    onPressed: _busy
-                        ? null
-                        : () => _act(() => a.addDevice(_name.text.trim())),
-                    child: Text(
-                      _existing.isEmpty ? l.setupAddDevice : l.setupNewDevice,
-                    ),
-                  ),
-                  if (_existing.isNotEmpty) ...[
-                    const SizedBox(height: 24),
+                  ] else ...[
                     Text(
-                      l.setupExistingTitle,
+                      l.setupDeviceTitle,
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
-                    const SizedBox(height: 4),
-                    Text(l.setupExistingHint),
-                    for (final d in _existing)
-                      // Кнопка — под именем и датой, а не справа: справа она сжимала текст в узкий столбик
-                      // («Последня / я активно / сть», полевой скриншот 30.10.2026).
-                      Card(
-                        key: Key('existing-${d.id}'),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            ListTile(
-                              leading: const Icon(Icons.smartphone),
-                              title: Text(d.name),
-                              subtitle: Text(
-                                d.lastSeenAt == null
-                                    ? l.commonNeverActive
-                                    : l.commonLastActive(
-                                        formatDateTime(context, d.lastSeenAt!),
-                                      ),
-                              ),
-                            ),
-                            Padding(
-                              padding: const EdgeInsetsDirectional.only(
-                                end: 8,
-                                bottom: 4,
-                              ),
-                              child: Align(
-                                alignment: AlignmentDirectional.centerEnd,
-                                child: TextButton(
-                                  onPressed: _busy ? null : () => _reuse(d),
-                                  child: Text(l.setupReuse),
+                    const SizedBox(height: 8),
+                    TextField(
+                      key: const Key('device-name'),
+                      controller: _name,
+                      maxLength: 64,
+                      decoration: InputDecoration(
+                        labelText: l.setupDeviceNameLabel,
+                        helperText: l.setupDeviceNameHint,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    FilledButton(
+                      key: const Key('add-device'),
+                      onPressed: _busy
+                          ? null
+                          : () => _act(() => a.addDevice(_name.text.trim())),
+                      child: Text(
+                        _existing.isEmpty ? l.setupAddDevice : l.setupNewDevice,
+                      ),
+                    ),
+                    if (_existing.isNotEmpty) ...[
+                      const SizedBox(height: 24),
+                      Text(
+                        l.setupExistingTitle,
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      const SizedBox(height: 4),
+                      Text(l.setupExistingHint),
+                      for (final d in _existing)
+                        // Кнопка — под именем и датой, а не справа: справа она сжимала текст в узкий столбик
+                        // («Последня / я активно / сть», полевой скриншот 30.10.2026).
+                        Card(
+                          key: Key('existing-${d.id}'),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              ListTile(
+                                leading: const Icon(Icons.smartphone),
+                                title: Text(d.name),
+                                subtitle: Text(
+                                  d.lastSeenAt == null
+                                      ? l.commonNeverActive
+                                      : l.commonLastActive(
+                                          formatDateTime(
+                                            context,
+                                            d.lastSeenAt!,
+                                          ),
+                                        ),
                                 ),
                               ),
-                            ),
-                          ],
+                              Padding(
+                                padding: const EdgeInsetsDirectional.only(
+                                  end: 8,
+                                  bottom: 4,
+                                ),
+                                child: Align(
+                                  alignment: AlignmentDirectional.centerEnd,
+                                  child: TextButton(
+                                    onPressed: _busy ? null : () => _reuse(d),
+                                    child: Text(l.setupReuse),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                      ),
+                    ],
+                  ],
+                  if (_error != null) ...[
+                    ErrorText(actionErrorText(l, _error!)),
+                    ..._errorActions(l, _error!),
                   ],
                 ],
-                if (_error != null) ...[
-                  ErrorText(actionErrorText(l, _error!)),
-                  ..._errorActions(l, _error!),
-                ],
-              ],
+              ),
             ),
     );
   }

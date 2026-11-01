@@ -20,6 +20,11 @@ import 'package:tayra_api/tayra_api.dart';
 ///
 /// Прочитать упаковку может только этот телефон. Принятая упаковка гасит ключ: второй раз её не применить. Ни упаковка,
 /// ни её содержимое не пишутся в журнал.
+///
+/// Стартовая лента — байтами как есть ([BootstrapPayload.feed], [rawJsonValue]): с 01.11.2026 панель подписывает её своим
+/// ключом (`feed_sig`, VPN-system `APP_BOOTSTRAP_FEED_KEY`), и служба Windows принимает ленту только с этой подписью над
+/// теми же байтами (`feed.start`, docs/08, «Вход на Windows»). Подписи нет (панель без ключа) — [BootstrapPayload.feedSignature]
+/// null.
 
 /// Начало текста упаковки (`appbootstrap.Prefix`).
 const bootstrapPrefix = 'TAYRA1.';
@@ -73,6 +78,7 @@ class BootstrapPayload {
     required this.feedNodesTotal,
     required this.apiEndpoints,
     required this.subEndpoints,
+    required this.feedSignature,
   });
 
   final DateTime createdAt;
@@ -84,8 +90,12 @@ class BootstrapPayload {
   final String deviceName;
   final Uri configUrl;
 
-  /// Лента native-v1 (JSON) — как её получила бы служба по `config_url`; возможно, урезанная по местам.
+  /// Лента native-v1 (JSON) — как её получила бы служба по `config_url`; возможно, урезанная по местам. Байты — ровно
+  /// те, что в упаковке (их подписала панель).
   final Uint8List feed;
+
+  /// Подпись панели над лентой (`feed_sig`, base64url Ed25519; docs/08, «Вход на Windows»); null — панель не подписала.
+  final String? feedSignature;
   final int feedNodes;
   final int feedNodesTotal;
   final List<Uri> apiEndpoints;
@@ -94,8 +104,9 @@ class BootstrapPayload {
   /// Лента урезана, чтобы упаковка поместилась в сообщение Telegram: полная придёт через туннель.
   bool get partialFeed => feedNodes < feedNodesTotal;
 
-  /// Неверное поле — [FormatException] с путём (без значения).
-  factory BootstrapPayload.fromJson(Object? json) {
+  /// Неверное поле — [FormatException] с путём (без значения). [feedBytes] — байты поля `feed` из текста упаковки
+  /// ([rawJsonValue]); null — лента берётся из разобранного JSON (тесты без текста).
+  factory BootstrapPayload.fromJson(Object? json, {Uint8List? feedBytes}) {
     final r = JsonReader.of(json, 'bootstrap');
     final version = r.integer('v');
     if (version != bootstrapVersion) {
@@ -124,7 +135,8 @@ class BootstrapPayload {
       deviceId: device.integer('id'),
       deviceName: device.string('name'),
       configUrl: Uri.parse(device.string('config_url')),
-      feed: Uint8List.fromList(utf8.encode(jsonEncode(feed))),
+      feed: feedBytes ?? Uint8List.fromList(utf8.encode(jsonEncode(feed))),
+      feedSignature: r.optString('feed_sig'),
       feedNodes: r.integer('feed_nodes'),
       feedNodesTotal: r.integer('feed_nodes_total'),
       apiEndpoints: urls('api_endpoints'),
@@ -336,8 +348,14 @@ class BootstrapKeys {
     }
     final BootstrapPayload p;
     try {
+      final text = utf8.decode(gzip.decode(plain));
+      final feed = rawJsonValue(text, 'feed');
+      if (feed == null) {
+        throw const FormatException('bootstrap.feed is not in the package');
+      }
       p = BootstrapPayload.fromJson(
-        jsonDecode(utf8.decode(gzip.decode(plain))),
+        jsonDecode(text),
+        feedBytes: Uint8List.fromList(utf8.encode(feed)),
       );
     } on BootstrapError {
       rethrow;
@@ -354,5 +372,88 @@ class BootstrapKeys {
       );
     }
     return p;
+  }
+}
+
+/// Текст значения ключа [key] верхнего уровня JSON-объекта [json] как есть (без разбора и повторного кодирования) или
+/// null — ключа нет или текст не объект. Нужен для подписи стартовой ленты: служба Windows проверяет подпись панели над
+/// байтами ленты, а `jsonEncode(jsonDecode(…))` их меняет (экранирование, числа). Текст считается корректным JSON (его
+/// уже разобрал `jsonDecode`); ошибка формы — [FormatException].
+String? rawJsonValue(String json, String key) {
+  var i = 0;
+  void ws() {
+    while (i < json.length && ' \t\r\n'.contains(json[i])) {
+      i++;
+    }
+  }
+
+  /// Конец строки, начатой кавычкой в позиции i.
+  int stringEnd(int from) {
+    var j = from + 1;
+    while (j < json.length) {
+      final c = json[j];
+      if (c == '\\') {
+        j += 2;
+        continue;
+      }
+      if (c == '"') return j + 1;
+      j++;
+    }
+    throw const FormatException('unterminated JSON string');
+  }
+
+  /// Конец значения, которое начинается в позиции from.
+  int valueEnd(int from) {
+    final c = json[from];
+    if (c == '"') return stringEnd(from);
+    if (c == '{' || c == '[') {
+      var depth = 0;
+      var j = from;
+      while (j < json.length) {
+        final d = json[j];
+        if (d == '"') {
+          j = stringEnd(j);
+          continue;
+        }
+        if (d == '{' || d == '[') depth++;
+        if (d == '}' || d == ']') {
+          depth--;
+          if (depth == 0) return j + 1;
+        }
+        j++;
+      }
+      throw const FormatException('unterminated JSON value');
+    }
+    var j = from;
+    while (j < json.length && !',}] \t\r\n'.contains(json[j])) {
+      j++;
+    }
+    return j;
+  }
+
+  ws();
+  if (i >= json.length || json[i] != '{') return null;
+  i++;
+  while (true) {
+    ws();
+    if (i >= json.length) {
+      throw const FormatException('unterminated JSON object');
+    }
+    if (json[i] == '}') return null;
+    if (json[i] != '"') throw const FormatException('JSON object key expected');
+    final keyEnd = stringEnd(i);
+    final name = jsonDecode(json.substring(i, keyEnd)) as String;
+    i = keyEnd;
+    ws();
+    if (i >= json.length || json[i] != ':') {
+      throw const FormatException('":" expected');
+    }
+    i++;
+    ws();
+    final start = i;
+    i = valueEnd(start);
+    if (name == key) return json.substring(start, i);
+    ws();
+    if (i < json.length && json[i] == ',') i++;
   }
 }

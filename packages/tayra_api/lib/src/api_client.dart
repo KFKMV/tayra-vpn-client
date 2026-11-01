@@ -172,18 +172,60 @@ class TayraApi {
   }
 
   /// `POST /v1/auth/google/start` — попытка входа через Google (VPN-system docs/05, «Вход через Google»): [challenge] —
-  /// S256 от code_verifier приложения, [state] — state приложения (вернётся в App Link `/app-return/google`).
+  /// S256 от code_verifier приложения, [state] — state приложения (вернётся в App Link `/app-return/google`, а с
+  /// [redirectUri] — на loopback приложения на компьютере: `http://127.0.0.1:<порт>/tayra-sign-in`, VPN-system docs/18,
+  /// «Вход в приложение на компьютере»).
   Future<GoogleStart> googleStart({
     required String challenge,
     required String state,
+    Uri? redirectUri,
   }) async => GoogleStart.fromJson(
     await _json(
       'POST',
       '/v1/auth/google/start',
-      body: {'client': 'app', 'code_challenge': challenge, 'state': state},
+      body: {
+        'client': 'app',
+        'code_challenge': challenge,
+        'state': state,
+        'redirect_uri': ?redirectUri?.toString(),
+      },
       expect: {200},
     ),
   );
+
+  /// `POST /v1/auth/telegram/app/start` — вход приложения на компьютере через Telegram-виджет кабинета с возвратом на
+  /// loopback [redirectUri] (VPN-system docs/18): ответ — страница кабинета, которую приложение открывает в браузере.
+  Future<TelegramAppStart> telegramAppStart({
+    required String challenge,
+    required String state,
+    required Uri redirectUri,
+  }) async => TelegramAppStart.fromJson(
+    await _json(
+      'POST',
+      '/v1/auth/telegram/app/start',
+      body: {
+        'code_challenge': challenge,
+        'state': state,
+        'redirect_uri': redirectUri.toString(),
+      },
+      expect: {200},
+    ),
+  );
+
+  /// `POST /v1/auth/telegram/app/finish` — код итога с loopback и code_verifier попытки: сессия приложения или второй
+  /// шаг 2FA.
+  Future<SignInResult> telegramAppFinish({
+    required String code,
+    required String verifier,
+  }) async {
+    final r = await _json(
+      'POST',
+      '/v1/auth/telegram/app/finish',
+      body: {'code': code, 'code_verifier': verifier, 'session': sessionMode},
+      expect: {200},
+    );
+    return _signIn(r);
+  }
 
   /// `POST /v1/auth/google/finish` — код итога из App Link и code_verifier попытки: сессия приложения или второй шаг.
   Future<SignInResult> googleFinish({

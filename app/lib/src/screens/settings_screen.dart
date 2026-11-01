@@ -15,6 +15,7 @@ import 'background_screen.dart';
 import 'connection_check_screen.dart';
 import 'device_settings_screen.dart';
 import 'leak_protection_screen.dart';
+import 'license_screen.dart';
 import 'support_screen.dart';
 import 'update_screen.dart';
 
@@ -131,6 +132,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Widget build(BuildContext context) {
     final l = AppLocalizations.of(context);
     final s = widget.services;
+    final f = s.platform.features;
     return Scaffold(
       appBar: AppBar(title: Text(l.settingsTitle)),
       body: ListView(
@@ -168,38 +170,49 @@ class _SettingsScreenState extends State<SettingsScreen> {
             trailing: const Icon(Icons.chevron_right),
             onTap: () => _push(() => SupportScreen(services: s)),
           ),
-          ListTile(
-            key: const Key('open-leak-protection'),
-            leading: const Icon(Icons.shield_outlined),
-            title: Text(l.settingsLeakProtection),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () => _push(() => LeakProtectionScreen(services: s)),
-          ),
+          // Постоянная VPN Android; на Windows утечки закрывает kill switch службы (docs/08, «Kill switch»).
+          if (f.alwaysOnVpn)
+            ListTile(
+              key: const Key('open-leak-protection'),
+              leading: const Icon(Icons.shield_outlined),
+              title: Text(l.settingsLeakProtection),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => _push(() => LeakProtectionScreen(services: s)),
+            ),
           ListTile(
             key: const Key('open-connection-check'),
             leading: const Icon(Icons.network_check),
             title: Text(l.checkOpen),
-            trailing: const Icon(Icons.chevron_right),
+            // Проверки «Проверки подключения» — системы и службы Android; на Windows — в плане (недоступно с причиной).
+            subtitle: f.connectionCheck ? null : Text(l.settingsNotOnWindows),
+            enabled: f.connectionCheck,
+            trailing: f.connectionCheck
+                ? const Icon(Icons.chevron_right)
+                : null,
             onTap: () => _push(() => ConnectionCheckScreen(services: s)),
           ),
-          ListTile(
-            key: const Key('open-background'),
-            leading: const Icon(Icons.battery_saver_outlined),
-            title: Text(l.settingsBackground),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () => _push(() => BackgroundScreen(services: s)),
-          ),
+          if (f.batterySettings)
+            ListTile(
+              key: const Key('open-background'),
+              leading: const Icon(Icons.battery_saver_outlined),
+              title: Text(l.settingsBackground),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => _push(() => BackgroundScreen(services: s)),
+            ),
           const Divider(),
           // Замена «Постоянной VPN» Android, которая не мешает другим VPN (docs/07, «Подключение при включении телефона»).
-          SwitchListTile(
-            key: const Key(connectOnBootKey),
-            title: Text(l.vpnConnectOnBoot),
-            subtitle: Text(l.vpnConnectOnBootDescription),
-            isThreeLine: true,
-            value: _settings.toggle(connectOnBootKey),
-            onChanged: (v) => _set(connectOnBootKey, '$v'),
-          ),
-          const Divider(),
+          // На Windows подключение при входе в Windows — в плане: переключателя нет.
+          if (f.connectOnBoot) ...[
+            SwitchListTile(
+              key: const Key(connectOnBootKey),
+              title: Text(l.vpnConnectOnBoot),
+              subtitle: Text(l.vpnConnectOnBootDescription),
+              isThreeLine: true,
+              value: _settings.toggle(connectOnBootKey),
+              onChanged: (v) => _set(connectOnBootKey, '$v'),
+            ),
+            const Divider(),
+          ],
           ..._choice(
             'theme_mode',
             l.settingsTheme,
@@ -217,7 +230,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
             l.settingsLanguageDescription,
             {'system': l.languageSystem, 'en': 'English', 'ru': 'Русский'},
           ),
-          if (s.updates.config.enabled) ...[
+          // Обновления Windows — подписанный updater (W4): до него — пункт с причиной.
+          if (!f.apkUpdates)
+            ListTile(
+              key: const Key('check-updates'),
+              leading: const Icon(Icons.system_update),
+              title: Text(l.updateCheck),
+              subtitle: Text(l.settingsNotOnWindows),
+              enabled: false,
+            )
+          else if (s.updates.config.enabled) ...[
             ..._choice(
               'update_channel',
               l.updateChannel,
@@ -265,25 +287,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             isThreeLine: _enginesLine(l) != null,
           ),
-          // Лицензии (GPL-3.0, docs/04-build-and-release.md, «Лицензии в приложении»): приложение, пакеты Dart и Flutter
-          // (их Flutter добавляет сам) и компоненты из lib/src/licenses.dart.
+          // Лицензия приложения — GPL-3.0 (docs/04-build-and-release.md, «Лицензии в приложении»): свой экран с текстом,
+          // лицензии компонентов — ссылкой на нём.
           ListTile(
             key: const Key('settings-licenses'),
             leading: const Icon(Icons.gavel_outlined),
             title: Text(l.settingsLicenses),
             subtitle: Text(l.settingsLicensesDescription),
             trailing: const Icon(Icons.chevron_right),
-            onTap: () => showLicensePage(
-              context: context,
-              applicationName: l.appTitle,
-              applicationVersion: l.settingsVersion(
-                appVersionName,
-                appVersionCode,
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => LicenseScreen(log: widget.services.log),
               ),
-              applicationLegalese: l.settingsLicensesLegalese,
             ),
           ),
-          // Исходный код этой версии — архив выпуска на dl.tayravpn.com (GPL-3.0 §6d), во внешнем браузере; нет
+          // Исходный код этой версии — тег выпуска в публичном репозитории (GPL-3.0 §6d), во внешнем браузере; нет
           // приложения, чтобы открыть, — понятная ошибка (runAction, `browser_unavailable`).
           ListTile(
             key: const Key('settings-source-code'),
@@ -293,7 +311,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             trailing: const Icon(Icons.open_in_new),
             onTap: () => runAction(
               context,
-              () => s.platform.openExternal(sourceArchiveUrl(appVersionName)),
+              () => s.platform.openExternal(sourceCodeUrl(appVersionName)),
             ),
           ),
           ListTile(

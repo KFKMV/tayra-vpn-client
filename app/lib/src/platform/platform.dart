@@ -19,10 +19,103 @@ export 'platform_api.g.dart'
         LanProbe,
         PrivateDnsStatus;
 
-/// Что приложению нужно от Android, кроме VPN-службы: идентификатор и модель устройства, ссылки App Link кабинета,
-/// браузер (кабинет — Trusted Web Activity, остальное — Custom Tabs), «Поделиться» и установленные приложения. В тестах —
-/// заглушка.
+/// Что есть у платформы из того, что приложение умеет на Android (docs/08, «Интерфейс на Windows»). Функции, которых у
+/// платформы нет, экраны скрывают или показывают недоступными с причиной — а не вызывают, чтобы получить отказ. Набор
+/// задаёт сама платформа ([PlatformBridge.features]), значений по умолчанию нет.
+class PlatformFeatures {
+  const PlatformFeatures({
+    required this.name,
+    required this.appLinks,
+    required this.perAppRules,
+    required this.alwaysOnVpn,
+    required this.batterySettings,
+    required this.apkUpdates,
+    required this.connectionCheck,
+    required this.connectOnBoot,
+    required this.feedHandover,
+    required this.serviceSettings,
+    required this.switchLog,
+    required this.probes,
+  });
+
+  /// Для журнала: android, windows.
+  final String name;
+
+  /// Ответы кабинета ссылкой App Link (`/app-return/*`): вход через Telegram-виджет и Google, возврат после оплаты. На
+  /// Windows — нет: своя схема ссылок регистрируется установщиком (W4).
+  final bool appLinks;
+
+  /// Правила приложений настроек устройства (пакеты Android: через VPN, напрямую, без интернета, скрыть VPN). На
+  /// Windows VPN — для всего компьютера.
+  final bool perAppRules;
+
+  /// Постоянная VPN Android и её пауза («Защита от утечек», предупреждение перед «Отключить»). На Windows утечки
+  /// закрывает kill switch службы.
+  final bool alwaysOnVpn;
+
+  /// Оптимизация батареи и «Работа в фоне».
+  final bool batterySettings;
+
+  /// Обновление APK по подписанному списку версий. На Windows — подписанный updater (W4).
+  final bool apkUpdates;
+
+  /// «Проверка подключения» (частный DNS, локальная сеть и проверки службы Android). На Windows — в плане.
+  final bool connectionCheck;
+
+  /// «Подключаться при включении телефона». На Windows — подключение при входе в Windows, в плане.
+  final bool connectOnBoot;
+
+  /// Запасной путь «лента через интерфейс» (служба Android принимает ленту от интерфейса). Служба Windows ленту от
+  /// интерфейса не принимает (docs/08, «Канал»).
+  final bool feedHandover;
+
+  /// Настройки службы из локальных настроек (`vpn_checks_while_asleep` и др. — все про Android).
+  final bool serviceSettings;
+
+  /// Журнал переключений службы («Авто» Android).
+  final bool switchLog;
+
+  /// Замер протоколов места по запросу (панель протоколов, `probeAll`). Служба Windows замеряет только при подключении.
+  final bool probes;
+
+  static const android = PlatformFeatures(
+    name: 'android',
+    appLinks: true,
+    perAppRules: true,
+    alwaysOnVpn: true,
+    batterySettings: true,
+    apkUpdates: true,
+    connectionCheck: true,
+    connectOnBoot: true,
+    feedHandover: true,
+    serviceSettings: true,
+    switchLog: true,
+    probes: true,
+  );
+
+  static const windows = PlatformFeatures(
+    name: 'windows',
+    appLinks: false,
+    perAppRules: false,
+    alwaysOnVpn: false,
+    batterySettings: false,
+    apkUpdates: false,
+    connectionCheck: false,
+    connectOnBoot: false,
+    feedHandover: false,
+    serviceSettings: false,
+    switchLog: false,
+    probes: false,
+  );
+}
+
+/// Что приложению нужно от платформы, кроме VPN-службы: идентификатор и модель устройства, ссылки App Link кабинета,
+/// браузер (Android: кабинет — Trusted Web Activity, остальное — Custom Tabs; Windows — браузер по умолчанию),
+/// «Поделиться», установленные приложения и системные экраны Android. В тестах — заглушка.
 abstract interface class PlatformBridge {
+  /// Что есть у этой платформы ([PlatformFeatures]).
+  PlatformFeatures get features;
+
   /// ANDROID_ID и «Производитель Модель». Отказ — [PlatformCommandError] с кодом `device_id_unavailable`.
   Future<DeviceIdentity> identity();
 
@@ -102,6 +195,9 @@ class AndroidPlatform implements PlatformBridge, AppLinkListener {
   final _api = PlatformHostApi();
   final _cabinet = CabinetHostApi();
   final _links = StreamController<String>.broadcast();
+
+  @override
+  PlatformFeatures get features => PlatformFeatures.android;
 
   @override
   void onAppLink(String url) => _links.add(url);
@@ -275,21 +371,26 @@ class AndroidPlatform implements PlatformBridge, AppLinkListener {
   }
 
   @override
-  Future<void> shareTextFile(String name, String text) async {
-    final file = XFile.fromData(
-      utf8.encode(text),
-      mimeType: 'text/plain',
-      name: name,
+  Future<void> shareTextFile(String name, String text) =>
+      shareTextFileWith(_log, name, text);
+}
+
+/// «Поделиться» текстовым файлом (share_plus: Android — окно «Поделиться», Windows 10 1809+ — окно «Поделиться»
+/// Windows). Отказ — `share_unavailable`.
+Future<void> shareTextFileWith(AppLog log, String name, String text) async {
+  final file = XFile.fromData(
+    utf8.encode(text),
+    mimeType: 'text/plain',
+    name: name,
+  );
+  final ShareResult r;
+  try {
+    r = await SharePlus.instance.share(
+      ShareParams(files: [file], fileNameOverrides: [name]),
     );
-    final ShareResult r;
-    try {
-      r = await SharePlus.instance.share(
-        ShareParams(files: [file], fileNameOverrides: [name]),
-      );
-    } on PlatformException catch (e) {
-      _log.error('share failed', e);
-      throw PlatformCommandError('share_unavailable', e.message ?? 'share');
-    }
-    _log.info('log file shared: ${r.status.name}');
+  } on PlatformException catch (e) {
+    log.error('share failed', e);
+    throw PlatformCommandError('share_unavailable', e.message ?? 'share');
   }
+  log.info('log file shared: ${r.status.name}');
 }

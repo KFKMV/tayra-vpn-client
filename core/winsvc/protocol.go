@@ -23,7 +23,8 @@ import (
 const ProtocolVersion = 1
 
 // MaxFrame — предел тела кадра: 16 МиБ. Больше — ipc_frame_too_large, соединение закрывается (иначе один кадр занял
-// бы память службы без предела). Лента native-v1 (самое большое, что пойдёт по каналу в W1) — сотни КиБ.
+// бы память службы без предела). Самое большое, что идёт по каналу, — журнал службы (log.read, до LogReadMax) и лента
+// native-v1 (feed.state: сотни КиБ, до service.FeedMaxBytes в base64).
 const MaxFrame = 16 << 20
 
 // Имена каналов: команды (запрос — ответ) и события (служба → интерфейс).
@@ -32,19 +33,73 @@ const (
 	EventsPipe = `\\.\pipe\TayraVpn\events`
 )
 
-// Методы протокола версии 1 (contract/ipc/ipc-v1.schema.json, перечень method). Остальные команды интерфейса служба
-// получит в W1–W2; до тех пор интерфейс отвечает на них сам кодом not_supported_on_windows, не обращаясь к службе.
+// Методы протокола версии 1 (contract/ipc/ipc-v1.schema.json, перечень method). Набор узкий: «подключить по выбору
+// ленты / отключить / состояние / адрес ленты устройства / ключ WireGuard» (W1) и «идентификатор устройства / лента для
+// экранов / журнал службы» (W2), «срок хранения журнала службы / стартовая лента, подписанная панелью» (W2,
+// решения 01.11.2026). Конфиг, адреса и маршруты служба берёт из ленты сама; произвольный конфиг, лента или маршрут по
+// каналу не принимается — лента идёт из службы к интерфейсу владельца; единственное исключение — стартовая лента
+// упаковки бота с подписью панели, которую служба проверяет ключом из своей сборки (feed.start). Остальные команды интерфейса
+// (настройки службы, замеры, «Вернуть», журнал переключений…) интерфейс отклоняет сам кодом not_supported_on_windows.
 const (
-	MethodHello  = "hello"
-	MethodStatus = "status"
+	MethodHello      = "hello"
+	MethodStatus     = "status"
+	MethodConnect    = "connect"
+	MethodDisconnect = "disconnect"
+	// MethodDeviceSet — адрес ленты устройства с токеном ({"feed_url": "https://…"}): служба хранит его под DPAPI.
+	MethodDeviceSet = "device.set"
+	// MethodDeviceClear — выход или удаление устройства: адрес ленты и лента удаляются, VPN отключается.
+	MethodDeviceClear = "device.clear"
+	// MethodWGKey — открытый ключ WireGuard/AmneziaWG устройства ({"rotate": false}) для PUT /v1/devices/{id}/wg-key.
+	MethodWGKey = "wg.key"
+	// MethodDeviceID — идентификатор устройства этого компьютера и его модель (DeviceIDResult): пробный период и «тот же
+	// компьютер — то же устройство» на панели, как ANDROID_ID.
+	MethodDeviceID = "device.id"
+	// MethodFeedState — сохранённая лента службы для экранов (service.FeedView), без запроса к панели.
+	MethodFeedState = "feed.state"
+	// MethodFeedRefresh — запрос ленты по ETag сейчас и её итог (service.FeedView); до service.FeedTimeout.
+	MethodFeedRefresh = "feed.refresh"
+	// MethodLogRead — журнал службы для выгрузки в поддержку (LogResult): строки файлов log\service.log* или памяти.
+	MethodLogRead = "log.read"
+	// MethodLogRetention — срок хранения журнала службы ({"days": N}, log_retention_days приложения): служба хранит его в
+	// state\ и применяет сама (logretention.go).
+	MethodLogRetention = "log.retention"
+	// MethodFeedStart — стартовая лента из упаковки входа через бота, подписанная панелью (startfeed.go): служба
+	// проверяет подпись ключом из сборки сама и только тогда сохраняет ленту как свою.
+	MethodFeedStart = "feed.start"
 )
 
 // Methods — все методы протокола этой версии (сверяет TestContractMatchesCode).
-var Methods = []string{MethodHello, MethodStatus}
+var Methods = []string{MethodHello, MethodStatus, MethodConnect, MethodDisconnect, MethodDeviceSet, MethodDeviceClear, MethodWGKey,
+	MethodDeviceID, MethodFeedState, MethodFeedRefresh, MethodLogRead, MethodLogRetention, MethodFeedStart}
+
+// DeviceSetParams — параметры device.set.
+type DeviceSetParams struct {
+	FeedURL string `json:"feed_url"`
+}
+
+// WGKeyParams — параметры wg.key; WGKeyResult — ответ.
+type WGKeyParams struct {
+	Rotate bool `json:"rotate"`
+}
+
+// WGKeyResult — открытый ключ (base64).
+type WGKeyResult struct {
+	PublicKey string `json:"public_key"`
+}
+
+// LogResult — ответ log.read: строки журнала службы, старые первыми. Больше LogReadMax байт — только последние строки,
+// первой — строка о том, сколько не вошло.
+type LogResult struct {
+	Lines []string `json:"lines"`
+}
+
+// LogReadMax — предел ответа log.read: весь журнал с прежними файлами (DefaultLogMaxBytes × (DefaultLogKeep + 1) = 4
+// МиБ) с запасом под JSON, в пределах кадра MaxFrame.
+const LogReadMax = 6 << 20
 
 // События канала events.
 const (
-	// EventStatus — состояние службы (то же, что ответ status); сразу после hello и при каждом изменении (W1).
+	// EventStatus — состояние службы (то же, что ответ status); сразу после hello и при каждом изменении.
 	EventStatus = "status"
 )
 
@@ -69,12 +124,16 @@ const (
 	CodeFrameTooLarge = "ipc_frame_too_large"
 	// CodeInternal — паника или ошибка без кода в обработчике метода службы (место — в журнале службы).
 	CodeInternal = "internal_error"
+	// CodeNotOwner — VPN этого компьютера настроил другой пользователь Windows (владелец устройства, Owner): этому
+	// пользователю метод недоступен, состояние — можно.
+	CodeNotOwner = "vpn_not_owner"
 )
 
 // ErrorCodes — все коды, которые служба отдаёт в error.code (сверяет TestContractMatchesCode). Коды ядра
 // (coreerr) приходят тем же полем и описаны в docs/05-errors.md, «Ядро».
 var ErrorCodes = []string{CodeVersionMismatch, CodeClientRejected, CodeHelloRequired, CodeMethodUnknown,
-	CodeFrameInvalid, CodeFrameTooLarge, CodeInternal}
+	CodeFrameInvalid, CodeFrameTooLarge, CodeInternal, CodeNotOwner, CodeStartFeedOff, CodeStartFeedInvalid,
+	CodeStartFeedSignature, CodeStartFeedExpired}
 
 // Request — запрос интерфейса: id — его номер (ответ несёт тот же), method — метод, params — объект параметров или
 // его нет.

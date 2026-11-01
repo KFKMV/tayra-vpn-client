@@ -1,0 +1,37 @@
+{
+  "comment": "appbootstrap v1 test vector with the start feed signature (VPN-system internal/appbootstrap, go test -run TestVectorSigned -update; feed key seed: tayra-start-feed-test-seed-32byt)",
+  "app_private_key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+  "app_public_key": "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw",
+  "package": "TAYRA1.ZLEBsdC-WocEvQePmJUAH8A-jp-VIvGI3RKNmEbUhGaBgoOEhYaHiImKi4xzDot9gebX5kv0VNVi4_uR-AkD9jP7-v665R8dn44wWsJ0db8oz8clyBP7jPS03Bb24npcQnFaByfEyt9dGmazv10OK-_GU1o1V0ExcvCGi5qxqlf8yyeCsOwyzhxBjOpk6uM9NztwQ4X2KjqwnAV-9UhFyCYzRFP_2QrRFRapaBp-SXWTdqtbWZcOjqheQ7hhwREdopHjz7psK0qoxggpGN3X1NPILVKBk-UBmymjA28q6OKL8TSJJeOFnAHFp7tjuANm2fWESRzH2DfIBT2dvDq8eCy7hU4lHGjAi91MFRE-QhRzo9N2pmqL62C9-zL0C4cczqqfsCt7JVcKhqBuErfZGM3RqVOWCbZKN82YeMjcOwb_7leeKCnqjy8s2vXvD25zh7YJV2jJSSjTUKZh7pAAgkEm46LtOiKn1hQC3w-vAGu3KG7taLjszAMqXWoI4CA00ZiNfCUhPpJAAeqy_LpLG3ttnKvXIchWMyTcH0TRAW9EL2aFP-N_Yd_JyiLyShaWsLkOt829O5V0kQH9ZApm3bYZNORDBuwTKZiShXbKbj4mg2Zf8c2p10wYT62Bdcv0",
+  "payload": {
+    "v": 1,
+    "created_at": "2026-11-01T12:00:00Z",
+    "expires_at": "2026-11-01T12:10:00Z",
+    "user_id": 42,
+    "session": {
+      "token": "test-session-token",
+      "first_use_by": "2026-11-01T12:10:00Z"
+    },
+    "device": {
+      "id": 7,
+      "name": "Android",
+      "config_url": "https://sub.example.net/sub/test-device-token?format=native-v1"
+    },
+    "feed": {
+      "active": true,
+      "nodes": [],
+      "note": "Алматы \u003ctest\u003e \u0026 \"q\"",
+      "schema_version": 1
+    },
+    "feed_nodes": 0,
+    "feed_nodes_total": 0,
+    "feed_endpoints": 0,
+    "api_endpoints": [
+      "https://app.example.net"
+    ],
+    "sub_endpoints": [
+      "https://sub.example.net"
+    ],
+    "feed_sig": "1ijoGFWMWEx3KFtsqgJS1X7lv6V0_Dj-rTvt27YFvrxfNGMPha-PTKHCRAYdTYBNjUZU6cVgTQqSNRE8MYpYAQ"
+  }
+}

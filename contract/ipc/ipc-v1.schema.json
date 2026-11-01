@@ -10,19 +10,41 @@
     "events": "\\\\.\\pipe\\TayraVpn\\events"
   },
   "oneOf": [
-    { "$ref": "#/$defs/request" },
-    { "$ref": "#/$defs/response" },
-    { "$ref": "#/$defs/event" }
+    {
+      "$ref": "#/$defs/request"
+    },
+    {
+      "$ref": "#/$defs/response"
+    },
+    {
+      "$ref": "#/$defs/event"
+    }
   ],
   "$defs": {
     "method": {
-      "enum": ["hello", "status"]
+      "enum": [
+        "hello",
+        "status",
+        "connect",
+        "disconnect",
+        "device.set",
+        "device.clear",
+        "wg.key",
+        "device.id",
+        "feed.state",
+        "feed.refresh",
+        "log.read",
+        "log.retention",
+        "feed.start"
+      ]
     },
     "eventName": {
-      "enum": ["status"]
+      "enum": [
+        "status"
+      ]
     },
     "errorCode": {
-      "description": "Codes of the channel. Core codes (core/coreerr, docs/05-errors.md) come in the same field.",
+      "description": "Codes of the channel. Core codes (core/coreerr) and service codes (core/service: feed_source_invalid, wg_key_store_failed, device_id_unavailable, ...; docs/05-errors.md) come in the same field. vpn_not_owner: the device of this computer belongs to another Windows user (only hello and status are allowed). start_feed_*: feed.start refused (start_feed_off: no panel key in this build; start_feed_invalid: params of a wrong form; start_feed_signature_invalid: the signature does not match a panel key of the build for the device feed url; start_feed_expired: the package expired).",
       "enum": [
         "ipc_version_mismatch",
         "ipc_client_rejected",
@@ -30,118 +52,609 @@
         "ipc_method_unknown",
         "ipc_frame_invalid",
         "ipc_frame_too_large",
-        "internal_error"
+        "internal_error",
+        "vpn_not_owner",
+        "start_feed_off",
+        "start_feed_invalid",
+        "start_feed_signature_invalid",
+        "start_feed_expired"
       ]
     },
     "request": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "method"],
+      "required": [
+        "id",
+        "method"
+      ],
       "properties": {
-        "id": { "type": "integer", "minimum": 0 },
-        "method": { "type": "string" },
-        "params": { "type": ["object", "null"] }
+        "id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "method": {
+          "type": "string"
+        },
+        "params": {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
       },
       "allOf": [
         {
-          "if": { "properties": { "method": { "const": "hello" } } },
-          "then": { "properties": { "params": { "$ref": "#/$defs/helloParams" } }, "required": ["params"] }
+          "if": {
+            "properties": {
+              "method": {
+                "const": "hello"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "$ref": "#/$defs/helloParams"
+              }
+            },
+            "required": [
+              "params"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "device.set"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "$ref": "#/$defs/deviceSetParams"
+              }
+            },
+            "required": [
+              "params"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "wg.key"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "$ref": "#/$defs/wgKeyParams"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "log.retention"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "$ref": "#/$defs/logRetentionParams"
+              }
+            },
+            "required": [
+              "params"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "feed.start"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "$ref": "#/$defs/feedStartParams"
+              }
+            },
+            "required": [
+              "params"
+            ]
+          }
         }
       ]
     },
     "response": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id"],
+      "required": [
+        "id"
+      ],
       "properties": {
-        "id": { "type": "integer", "minimum": 0 },
+        "id": {
+          "type": "integer",
+          "minimum": 0
+        },
         "result": {},
-        "error": { "$ref": "#/$defs/error" }
+        "error": {
+          "$ref": "#/$defs/error"
+        }
       },
       "oneOf": [
-        { "required": ["result"] },
-        { "required": ["error"] }
+        {
+          "required": [
+            "result"
+          ]
+        },
+        {
+          "required": [
+            "error"
+          ]
+        }
       ]
     },
     "error": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["code", "message"],
+      "required": [
+        "code",
+        "message"
+      ],
       "properties": {
-        "code": { "type": "string" },
-        "message": { "type": "string" }
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
       }
     },
     "event": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["event", "data"],
+      "required": [
+        "event",
+        "data"
+      ],
       "properties": {
-        "event": { "$ref": "#/$defs/eventName" },
+        "event": {
+          "$ref": "#/$defs/eventName"
+        },
         "data": {}
       }
     },
     "helloParams": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["protocol", "build"],
+      "required": [
+        "protocol",
+        "build"
+      ],
       "properties": {
-        "protocol": { "type": "integer" },
-        "build": { "type": "string" }
+        "protocol": {
+          "type": "integer"
+        },
+        "build": {
+          "type": "string"
+        }
       }
     },
     "helloResult": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["protocol", "build", "core", "signed"],
+      "required": [
+        "protocol",
+        "build",
+        "core",
+        "signed"
+      ],
       "properties": {
-        "protocol": { "type": "integer" },
-        "build": { "type": "string" },
-        "core": { "type": "string" },
-        "signed": { "type": "boolean" }
+        "protocol": {
+          "type": "integer"
+        },
+        "build": {
+          "type": "string"
+        },
+        "core": {
+          "type": "string"
+        },
+        "signed": {
+          "type": "boolean"
+        }
       }
     },
     "status": {
-      "description": "Result of status and data of the status event. No server addresses, keys or configs.",
+      "description": "Result of status and data of the status event: the VPN state (core/service.Status), the relation of the caller to the device owner and the core of the service. No server addresses, keys, configs, SIDs or the feed url.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["state", "core", "build", "protocol", "engines"],
+      "required": [
+        "state",
+        "kill_switch",
+        "feed_source",
+        "owner",
+        "variants",
+        "place_pinned",
+        "protocol_pinned",
+        "feed_rev",
+        "core",
+        "build",
+        "protocol",
+        "engines"
+      ],
       "properties": {
-        "state": { "enum": ["disconnected"] },
-        "core": { "type": "string" },
-        "build": { "type": "string" },
-        "protocol": { "type": "integer" },
+        "state": {
+          "enum": [
+            "disconnected",
+            "connecting",
+            "probing",
+            "connected",
+            "reconnecting",
+            "disconnecting",
+            "failed"
+          ]
+        },
+        "error_code": {
+          "type": "string",
+          "description": "Code of the failure (docs/05-errors.md) when state is failed."
+        },
+        "connect_step": {
+          "enum": [
+            "feed",
+            "servers"
+          ]
+        },
+        "current": {
+          "type": "string",
+          "description": "Key node/id of the variant in use."
+        },
+        "connected_since_ms": {
+          "type": "integer"
+        },
+        "kill_switch": {
+          "enum": [
+            "off",
+            "on",
+            "holding"
+          ]
+        },
+        "kill_switch_reason": {
+          "enum": [
+            "connection_lost",
+            "service_restarted",
+            "remove_failed"
+          ]
+        },
+        "feed_source": {
+          "type": "boolean",
+          "description": "The service has the device feed url (device.set)."
+        },
+        "owner": {
+          "enum": [
+            "none",
+            "self",
+            "other"
+          ],
+          "description": "Who the caller is to the device owner: none (no device passed to the service), self (the caller passed it, or the admin tool), other (another Windows user did: only status is allowed)."
+        },
+        "variants": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/variant"
+          }
+        },
+        "place_pinned": {
+          "type": "boolean",
+          "description": "A place is chosen in the feed (not Auto)."
+        },
+        "protocol_pinned": {
+          "type": "boolean",
+          "description": "A protocol is chosen in the feed (not Auto)."
+        },
+        "feed_rev": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of the saved feed: grows with every new feed and when it is removed; on a change the interface reads feed.state."
+        },
+        "core": {
+          "type": "string"
+        },
+        "build": {
+          "type": "string"
+        },
+        "protocol": {
+          "type": "integer"
+        },
         "engines": {
           "type": "array",
-          "items": { "$ref": "#/$defs/engine" }
+          "items": {
+            "$ref": "#/$defs/engine"
+          }
+        }
+      }
+    },
+    "variant": {
+      "description": "An endpoint of the feed for the screens, without addresses and keys.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "key",
+        "country",
+        "city",
+        "profile",
+        "profile_label",
+        "choice_place",
+        "choice_protocol",
+        "status"
+      ],
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "country": {
+          "type": "string"
+        },
+        "city": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "profile_label": {
+          "type": "string"
+        },
+        "choice_place": {
+          "type": "boolean"
+        },
+        "choice_protocol": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string"
         }
       }
     },
     "engine": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "engines", "profiles", "module", "version", "license", "built"],
+      "required": [
+        "name",
+        "engines",
+        "profiles",
+        "module",
+        "version",
+        "license",
+        "built"
+      ],
       "properties": {
-        "name": { "type": "string" },
-        "engines": { "type": "array", "items": { "type": "string" } },
-        "profiles": { "type": "array", "items": { "type": "string" } },
-        "module": { "type": "string" },
-        "version": { "type": "string" },
-        "license": { "type": "string" },
-        "built": { "type": "boolean" },
+        "name": {
+          "type": "string"
+        },
+        "engines": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "profiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "module": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "license": {
+          "type": "string"
+        },
+        "built": {
+          "type": "boolean"
+        },
         "takes": {
           "type": "array",
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["engine", "profile", "networks", "reason"],
+            "required": [
+              "engine",
+              "profile",
+              "networks",
+              "reason"
+            ],
             "properties": {
-              "engine": { "type": "string" },
-              "profile": { "type": "string" },
-              "networks": { "type": "array", "items": { "type": "string" } },
-              "reason": { "type": "string" }
+              "engine": {
+                "type": "string"
+              },
+              "profile": {
+                "type": "string"
+              },
+              "networks": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "reason": {
+                "type": "string"
+              }
             }
           }
+        }
+      }
+    },
+    "deviceSetParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "feed_url"
+      ],
+      "properties": {
+        "feed_url": {
+          "type": "string",
+          "description": "https device feed url with the token: a secret, never logged"
+        }
+      }
+    },
+    "wgKeyParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rotate": {
+          "type": "boolean"
+        }
+      }
+    },
+    "wgKeyResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "public_key"
+      ],
+      "properties": {
+        "public_key": {
+          "type": "string"
+        }
+      }
+    },
+    "deviceIdResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "device_id",
+        "model"
+      ],
+      "properties": {
+        "device_id": {
+          "type": "string",
+          "pattern": "^win-[0-9a-f]{32}$",
+          "description": "Random id of this computer created once by the service (state\\device_id under DPAPI): Tayra-Device-Id and device_id of POST /v1/trial."
+        },
+        "model": {
+          "type": "string",
+          "description": "Manufacturer and model of the computer from the BIOS, or \"Windows PC\": the default device name."
+        }
+      }
+    },
+    "feedResult": {
+      "description": "The saved feed of the service for the screens (feed.state, feed.refresh; core/service.FeedView). Only to the device owner.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "from_cache"
+      ],
+      "properties": {
+        "body": {
+          "type": "string",
+          "contentEncoding": "base64",
+          "description": "native-v1 feed as is; absent when the service has none"
+        },
+        "etag": {
+          "type": "string"
+        },
+        "fetched_at_ms": {
+          "type": "integer"
+        },
+        "from_cache": {
+          "type": "boolean",
+          "description": "The last request did not confirm the feed: this is the saved one."
+        },
+        "error_code": {
+          "type": "string",
+          "description": "Code of the last failed feed request: network, http_<status>, response_invalid, feed_source_missing."
+        }
+      }
+    },
+    "logResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lines"
+      ],
+      "properties": {
+        "lines": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Lines of log\\service.log* (or of this run in memory when log_retention_days is 0) oldest first, at most 6 MiB (then the first line says how many older lines are left out)."
+        }
+      }
+    },
+    "logRetentionParams": {
+      "description": "log.retention: log_retention_days of the app for the service log (only the device owner). 0 keeps the log of this run in memory only.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "days"
+      ],
+      "properties": {
+        "days": {
+          "enum": [
+            0,
+            1,
+            3,
+            7,
+            14,
+            30
+          ]
+        }
+      }
+    },
+    "logRetentionResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "days",
+        "changed"
+      ],
+      "properties": {
+        "days": {
+          "type": "integer",
+          "description": "The retention the service log applies now."
+        },
+        "changed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "feedStartParams": {
+      "description": "feed.start: the start feed of the Telegram bot sign-in package with the panel signature (Ed25519 over \"tayra-start-feed-v1\\n\" + the device feed url of the service + \"\\n\" + expires + \"\\n\" + the feed bytes). The service checks it with the keys of its build; the result is feedResult. Only the device owner.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "feed",
+        "expires",
+        "sig"
+      ],
+      "properties": {
+        "feed": {
+          "type": "string",
+          "contentEncoding": "base64",
+          "description": "native-v1 feed bytes exactly as signed"
+        },
+        "expires": {
+          "type": "integer",
+          "description": "Expiry of the package, Unix seconds"
+        },
+        "sig": {
+          "type": "string",
+          "description": "Ed25519 signature, base64url without padding"
         }
       }
     }

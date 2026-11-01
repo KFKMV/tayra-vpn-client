@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tayra_vpn/src/account/bootstrap.dart';
 
@@ -45,6 +46,58 @@ void main() {
     });
     expect(p.expiresAt, DateTime.utc(2026, 10, 26, 12, 10));
     expect(p.toString(), isNot(contains('test-session-token')));
+  });
+
+  test('signed vector: the feed bytes as signed by the panel and its signature (feed_sig)', () async {
+    // VPN-system internal/appbootstrap/testdata/vector-v1-signed.json (go test -run TestVectorSigned -update): лента с
+    // не-ASCII и знаками, которые json экранирует, — байты должны дойти до службы Windows ровно такими, как подписаны.
+    final v = jsonDecode(
+      File('test/fixtures/bootstrap-vector-v1-signed.json').readAsStringSync(),
+    ) as Map<String, Object?>;
+    final when = DateTime.utc(2026, 11, 1, 12, 5);
+    final keys = BootstrapKeys(MemoryBootstrapKeyStore(), clock: () => when);
+    final p = await keys.open(
+      v['package'] as String,
+      BootstrapKey(b64(v['app_private_key'] as String), when),
+    );
+    final sig = p.feedSignature;
+    expect(sig, isNotNull);
+    final feed = utf8.decode(p.feed);
+    expect(feed, contains(r'\u003ctest\u003e'));
+    expect(feed, contains('Алматы'));
+    // Подпись — ключом панели тестов (зерно tayra-start-feed-test-seed-32byt) над сообщением службы Windows
+    // (core/winsvc/startfeed.go, StartFeedMessage).
+    final kp = await Ed25519().newKeyPairFromSeed(
+      utf8.encode('tayra-start-feed-test-seed-32byt'),
+    );
+    final message = [
+      ...utf8.encode(
+        'tayra-start-feed-v1\n${p.configUrl}\n${p.expiresAt.millisecondsSinceEpoch ~/ 1000}\n',
+      ),
+      ...p.feed,
+    ];
+    final ok = await Ed25519().verify(
+      message,
+      signature: Signature(b64(sig!), publicKey: await kp.extractPublicKey()),
+    );
+    expect(ok, isTrue);
+    // Пакет без подписи (прежний вектор) — null, без ошибки.
+    final old = vector();
+    final plain =
+        await BootstrapKeys(MemoryBootstrapKeyStore(), clock: () => at).open(
+          old['package'] as String,
+          BootstrapKey(b64(old['app_private_key'] as String), at),
+        );
+    expect(plain.feedSignature, isNull);
+  });
+
+  test('rawJsonValue: the value of a top-level key as written', () {
+    const text =
+        '{"a":{"x":"}\\"{"},"feed":{"n":[1,2.50,{"s":"\\u003c"}]} ,"b":3}';
+    expect(rawJsonValue(text, 'feed'), '{"n":[1,2.50,{"s":"\\u003c"}]}');
+    expect(rawJsonValue(text, 'b'), '3');
+    expect(rawJsonValue(text, 'missing'), isNull);
+    expect(rawJsonValue('[1]', 'feed'), isNull);
   });
 
   test('another key, a changed text, an old package and garbage are refused with codes', () async {

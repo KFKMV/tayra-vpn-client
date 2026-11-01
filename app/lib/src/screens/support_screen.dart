@@ -86,15 +86,22 @@ class _SupportScreenState extends State<SupportScreen> {
   /// получена — строка об этом в выгрузке.
   Future<Redacted> _log() async {
     List<String> switches;
-    try {
-      final l = AppLocalizations.of(context);
-      switches = switchLogLines(
-        await s.vpn.switchLog(),
-        shown: (code) => vpnErrorText(l, code),
-      );
-    } on VpnCommandError catch (e) {
-      s.log.warn('switch log is not available for the export: ${e.code}');
-      switches = ['switch log is not available: ${e.code}'];
+    if (!s.platform.features.switchLog) {
+      // Служба Windows журнала переключений пока не ведёт: строка об этом — в выгрузке, а не пустой раздел.
+      switches = [
+        'switch log: the ${s.platform.features.name} vpn service keeps none yet',
+      ];
+    } else {
+      try {
+        final l = AppLocalizations.of(context);
+        switches = switchLogLines(
+          await s.vpn.switchLog(),
+          shown: (code) => vpnErrorText(l, code),
+        );
+      } on VpnCommandError catch (e) {
+        s.log.warn('switch log is not available for the export: ${e.code}');
+        switches = ['switch log is not available: ${e.code}'];
+      }
     }
     List<String> service;
     try {

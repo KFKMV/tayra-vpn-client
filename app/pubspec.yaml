@@ -3,7 +3,7 @@
 name: tayra_vpn
 description: Tayra VPN for Android.
 publish_to: none
-version: 0.9.0+22
+version: 0.9.1+23
 
 environment:
   sdk: ^3.13.0

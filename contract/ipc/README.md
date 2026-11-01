@@ -11,7 +11,7 @@
 | Канал | Для чего |
 |---|---|
 | `\\.\pipe\TayraVpn\cmd` | Запрос — ответ. Интерфейс открывает соединение на команду (или на несколько подряд) и закрывает |
-| `\\.\pipe\TayraVpn\events` | События службы: после `hello` — сразу `status`, затем каждое изменение (W1). Односторонний: кадр клиента после `hello` закрывает соединение |
+| `\\.\pipe\TayraVpn\events` | События службы: после `hello` — сразу `status`, затем каждое изменение. Односторонний: кадр клиента после `hello` закрывает соединение |
 
 ACL обоих — `PipeSDDL` (`core/winsvc/sid.go`): Network — запрет, SYSTEM и администраторы — полный доступ, Interactive
 Users — чтение и запись данных без `FILE_CREATE_PIPE_INSTANCE`. Клиент открывает канал `CreateFileW` с доступом
@@ -35,7 +35,8 @@ Users — чтение и запись данных без `FILE_CREATE_PIPE_INS
 ## Порядок
 
 1. Клиент подключается и первым кадром шлёт `hello`: `{"protocol": 1, "build": "0.1.20+21"}`.
-2. Служба читает кадр и проверяет клиента (олицетворение возможно только после чтения): образ — `<папка службы>\Tayra.exe`,
+2. Служба читает кадр и проверяет клиента (олицетворение возможно только после чтения): образ — `<папка службы>\Tayra.exe` (или `tayra-service.exe` той же папки, запущенный с повышением, — команда
+   администратора),
    интерактивная сессия (не 0) — та же у процесса и токена, пользователь токена — пользователь этой сессии
    (`WTSQueryUserToken`), уровень — «идентификация». Не принят — `ipc_client_rejected` и закрытие; причина — только в
    журнале службы. Версий и сборки такой клиент не узнаёт.
@@ -48,18 +49,57 @@ Users — чтение и запись данных без `FILE_CREATE_PIPE_INS
 
 ## Методы протокола 1
 
+Протокол 1 дополнен командами VPN в W1 и командами устройства, ленты и журнала в W2 до первого выпуска Windows
+(выпущенных клиентов протокола 1 нет, интерфейс и служба всегда из одной сборки), поэтому версия не поднималась.
+
 | Метод | Параметры | Ответ |
 |---|---|---|
 | `hello` | `protocol`, `build` | `protocol`, `build`, `core`, `signed` |
-| `status` | — | `state` (в W0 — только `disconnected`), `core`, `build`, `protocol`, `engines` — движки сборки, как `engines()` на Android (`name`, `engines`, `profiles`, `module`, `version`, `license`, `built`, `takes`) |
+| `status` | — | состояние службы (ниже) |
+| `connect` | — | `{}` сразу; ход подключения — событиями `status`. Место и вариант — выбор устройства в ленте (`choice`), как на Android: вход по каналу не передаётся |
+| `disconnect` | — | `{}`; прерывает идущее подключение, снимает kill switch |
+| `device.set` | `feed_url` — адрес ленты устройства `https://…` с токеном | `{}`; служба хранит его под DPAPI (`state\feed_source.bin`); не `https://хост/…` — `feed_source_invalid` |
+| `device.clear` | — | `{}`; адрес ленты и сохранённая лента удаляются, VPN отключается |
+| `wg.key` | `rotate` (по умолчанию `false`) | `public_key` — открытый ключ WireGuard/AmneziaWG устройства для `PUT /v1/devices/{id}/wg-key`; приватный ключ из службы не выходит |
+| `device.id` | — | `device_id` — идентификатор устройства этого компьютера (`win-` и 32 знака hex: случайный, создан службой один раз, `state\device_id` под DPAPI) для `Tayra-Device-Id` и пробного периода; `model` — «Производитель Модель» из BIOS или `Windows PC` (имя устройства по умолчанию). Не создался или не сохранился — `device_id_unavailable` |
+| `feed.state` | — | Сохранённая лента службы для экранов (`feedResult`): `body` — лента native-v1 в base64 (нет ленты — поля нет), `etag`, `fetched_at_ms`, `from_cache` — последний запрос её не подтвердил, `error_code` — код отказа последнего запроса (`network`, `http_<статус>`, `response_invalid`, `feed_source_missing`) |
+| `feed.refresh` | — | Запрос ленты по ETag сейчас (до 20 с) и итог — тот же `feedResult`; отказ панели — не ошибка, а `error_code` с сохранённой лентой. Новая лента — `feed_rev` в состоянии растёт |
+| `log.read` | — | `lines` — строки `log\service.log*` (при «Не хранить» — строки этого запуска из памяти), старые первыми, до 6 МиБ (больше — последние, первая строка — сколько не вошло) |
+| `log.retention` | `days` — `log_retention_days` приложения: `0`, `1`, `3`, `7`, `14`, `30` | `days` — срок, который журнал службы применяет теперь, `changed` — изменился ли он. Служба хранит срок в `state\log_retention.bin` и применяет сама (docs/07, «Служба Windows»); другое значение — `ipc_frame_invalid` |
+| `feed.start` | `feed` — лента native-v1 из упаковки входа через бота (base64, байты как подписаны), `expires` — срок упаковки (секунды Unix), `sig` — подпись панели Ed25519 (base64url) | `feedResult` принятой ленты. Подпись — над `tayra-start-feed-v1\n<адрес ленты устройства у службы>\n<expires>\n<лента>`; служба проверяет её ключами своей сборки сама. Отказы: `start_feed_off` (ключей в сборке нет), `start_feed_invalid`, `start_feed_signature_invalid`, `start_feed_expired`, `feed_source_missing` (не было `device.set`) |
 
-Остальные команды интерфейса (подключить, отключить, лента, настройки…) служба получит в W1–W2; до тех пор
-`PipeVpnBridge` отвечает на них сам ошибкой `not_supported_on_windows`, не обращаясь к службе. Набор команд службы
-останется узким: «подключить к месту X / отключить / состояние / журнал» — конфиг и маршруты служба берёт из ленты сама,
-произвольный конфиг по каналу не принимается (docs/08, «Почему именованный канал»).
+**Состояние службы** (`status` и событие `status`): `state` — `disconnected`, `connecting`, `probing`, `connected`,
+`reconnecting`, `disconnecting`, `failed`; `error_code` — код отказа (docs/05-errors.md); `connect_step` — `feed` или
+`servers`; `current` — ключ варианта «нода/id»; `connected_since_ms`; `kill_switch` — `off`, `on` (фильтры WFP стоят,
+туннель работает), `holding` (фильтры стоят без туннеля: интернет закрыт до подключения или «Отключить») и
+`kill_switch_reason` — `connection_lost`, `service_restarted`, `remove_failed`; `feed_source` — у службы есть адрес ленты;
+`variants` — входы ленты без адресов и ключей (`key`, `country`, `city`, `profile`, `profile_label`, `choice_place`,
+`choice_protocol`, `status`); `place_pinned`, `protocol_pinned` — в ленте выбраны место и протокол (не «Авто»);
+`feed_rev` — номер сохранённой ленты (растёт с новой лентой и при её удалении: интерфейс перечитывает `feed.state`);
+`owner` — кем вызывающий приходится владельцу устройства: `none` (устройства нет), `self` (он его передал; у команды
+администратора — всегда), `other` (другой пользователь Windows) — своё у каждого подписчика событий; `core`, `build`, `protocol`, `engines` — движки сборки, как `engines()` на Android (`name`,
+`engines`, `profiles`, `module`, `version`, `license`, `built`, `takes`). Адреса ленты, адресов нод, ключей и конфигов
+в состоянии нет.
+
+**Кто может вызывать.** Интерфейс `Tayra.exe` из папки службы и команда администратора — `tayra-service.exe` из той же
+папки, запущенный с повышением (диагностика: `set-device`, `connect`, `disconnect`, `status`, `wg-key`, `clear-device`, `log`;
+docs/08, «Команды администратора»). **Владелец устройства** — пользователь Windows, который передал устройство
+(`device.set`): пока он есть, `connect`, `disconnect`, `device.set`, `device.clear`, `wg.key`, `device.id`,
+`feed.state`, `feed.refresh`, `log.read`, `log.retention`, `feed.start` другому пользователю отвечают `vpn_not_owner`,
+`hello` и `status` — всем; **исключение** (решение 01.11.2026): пока `kill_switch` — `holding` (VPN владельца оставил
+компьютер без интернета), другому пользователю можно `disconnect` — и только его, строкой журнала службы с номером
+сессии; команде администратора — всё (docs/08, «Владелец устройства и другие пользователи Windows»). Набор команд узкий:
+конфиг, маршруты и адреса служба берёт из ленты сама, произвольный конфиг, лента, адрес или маршрут по каналу не
+принимается (docs/08, «Почему именованный канал»); лента идёт из службы — интерфейсу владельца, единственное исключение —
+стартовая лента упаковки бота с подписью панели, которую служба проверяет ключом своей сборки (`feed.start`). Остальные
+команды интерфейса (прочие настройки службы Android, замеры по запросу, «Вернуть», журнал переключений…)
+`PipeVpnBridge` отклоняет сам ошибкой `not_supported_on_windows` или пишет строку журнала, не обращаясь к службе.
 
 ## Коды ошибок канала
 
-`ipc_version_mismatch`, `ipc_client_rejected`, `ipc_hello_required`, `ipc_method_unknown`, `ipc_frame_invalid`,
-`ipc_frame_too_large`, `internal_error`; плюс коды ядра (`core/coreerr`) тем же полем. Описание и что делать —
+`ipc_version_mismatch`, `ipc_client_rejected`, `ipc_hello_required`, `ipc_method_unknown`, `ipc_frame_invalid` (в том
+числе незнакомое поле в `params`), `ipc_frame_too_large`, `internal_error`, `vpn_not_owner` (устройство у другого
+пользователя Windows), `start_feed_off`, `start_feed_invalid`, `start_feed_signature_invalid`, `start_feed_expired`
+(`feed.start`); плюс коды ядра (`core/coreerr`) и службы (`core/service`: `feed_source_invalid`,
+`wg_key_store_failed`; `core/winsvc`: `device_id_unavailable`) тем же полем. Описание и что делать —
 `docs/05-errors.md`, «Служба Windows».

@@ -55,6 +55,13 @@ class _ProtocolSheetState extends State<ProtocolSheet> {
     super.initState();
     // Замер протоколов при открытии панели (VPN-system docs/19; по входу на протокол — бюджет замеров, docs/07); не
     // подключено — служба покажет последние замеры.
+    if (!s.platform.features.probes) {
+      // Служба Windows замеряет варианты только при подключении: панель показывает их последнее состояние.
+      s.log.info(
+        'protocol panel: no probe on request on ${s.platform.features.name}: the last states are shown',
+      );
+      return;
+    }
     s.vpn.probeAll().catchError((Object e) {
       s.log.warn('protocol panel: probe request failed: $e');
     });

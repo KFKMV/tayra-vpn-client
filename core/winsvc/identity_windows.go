@@ -52,6 +52,7 @@ func clientIdentity(h windows.Handle) (ClientIdentity, error) {
 		return id, fmt.Errorf("client token impersonation level: %w", err)
 	}
 	id.Level = levelName(lvl)
+	id.Elevated = tok.IsElevated()
 	id.SessionUser, id.SessionUserErr = sessionUser(id.ProcessSession)
 	return id, nil
 }

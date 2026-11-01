@@ -63,6 +63,8 @@ Future<AlwaysOnChoice> showAlwaysOnDisconnectDialog(
 /// постоянная VPN включена — сначала [showAlwaysOnDisconnectDialog]. Состояние постоянной VPN неизвестно (служба не
 /// ответила) — отключить без окна, строка в журнале. Каждое решение — в журнал.
 Future<bool> confirmDisconnect(BuildContext context, AppServices s) async {
+  // Постоянной VPN Android на этой платформе нет (Windows): предупреждать не о чем.
+  if (!s.platform.features.alwaysOnVpn) return true;
   if (s.settings.toggle(alwaysOnPauseKey)) return true;
   final LeakProtection st;
   try {

@@ -327,6 +327,12 @@
   },
   {
    "packages": [
+    "golang.zx2c4.com/wireguard/windows v1.1.1 (tunnel/firewall, adapted in core/winsvc/firewall)"
+   ],
+   "file": "go/golang.zx2c4.com-wireguard-windows.txt"
+  },
+  {
+   "packages": [
     "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0",
     "androidx.browser:browser:1.9.0",
     "AndroidX and Kotlin libraries of the Flutter plugins (Android)"

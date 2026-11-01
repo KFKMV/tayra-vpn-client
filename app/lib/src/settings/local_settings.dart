@@ -113,7 +113,8 @@ const localSettingSpecs = [
   // умолчанию с 27.10.2026, решение владельца; до этого — 7 дней): журналы не пишутся на диск, в памяти — только
   // текущий запуск (журнал интерфейса — до 500 записей, службы — до 256 КБ), сохранённые файлы удаляются при выборе.
   // У существующих установок значение уже записано явно и не меняется. Значение передаётся службе :vpn
-  // (VpnController.syncServiceSettings) и журналу интерфейса (main.dart).
+  // (VpnController.syncServiceSettings) и журналу интерфейса (main.dart); на Windows — службе TayraVpn методом
+  // log.retention (те же варианты и то же значение по умолчанию у службы, core/winsvc/logretention.go; docs/07).
   LocalSettingSpec(
     key: logRetentionDaysKey,
     kind: SettingKind.choice,

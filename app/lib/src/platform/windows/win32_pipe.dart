@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io' show sleep;
 import 'dart:isolate';
@@ -9,7 +11,16 @@ import 'ipc.dart';
 
 /// Транспорт канала: одно соединение на вызов — подключиться, hello, запрос, ответ, закрыть. Ошибка — [IpcError].
 abstract interface class PipeTransport {
-  Future<PipeCallResult> call(String method, Map<String, Object?>? params);
+  /// [timeout] — срок этого вызова вместо обычного (feed.refresh: служба ждёт панель до 20 с).
+  Future<PipeCallResult> call(
+    String method,
+    Map<String, Object?>? params, {
+    Duration? timeout,
+  });
+
+  /// События службы по каналу events (`{event, data}`): одно соединение, пока подписка жива. Разрыв — ошибка [IpcError]
+  /// и конец потока; переподключается вызывающий (PipeVpnBridge.statusEvents).
+  Stream<Map<String, Object?>> events();
 }
 
 /// Ответ вызова: ответ hello (сборка и версия службы — для журнала) и результат метода.
@@ -40,21 +51,117 @@ class WindowsPipeTransport implements PipeTransport {
   @override
   Future<PipeCallResult> call(
     String method,
-    Map<String, Object?>? params,
-  ) async {
+    Map<String, Object?>? params, {
+    Duration? timeout,
+  }) async {
     final args = _CallArgs(
       pipe,
       service,
       build,
       method,
       params,
-      timeout.inMilliseconds,
+      (timeout ?? this.timeout).inMilliseconds,
     );
     final out = await Isolate.run(() => _callSync(args));
     if (out.errorCode != null) {
       throw IpcError(out.errorCode!, out.errorMessage!);
     }
     return PipeCallResult(out.hello!, out.result);
+  }
+
+  @override
+  Stream<Map<String, Object?>> events() => _windowsEvents(_eventsArgs());
+}
+
+extension on WindowsPipeTransport {
+  _CallArgs _eventsArgs() => _CallArgs(
+    ipcEventsPipe,
+    service,
+    build,
+    '',
+    null,
+    timeout.inMilliseconds,
+  );
+}
+
+/// События — в долгом изоляте ([Isolate.spawn]): он открывает канал events с той же проверкой службы, шлёт hello и
+/// читает кадры, пока поток не отменят (изолят убивается) или служба не закроет канал (сообщение-ошибка и конец).
+Stream<Map<String, Object?>> _windowsEvents(_CallArgs args) {
+  late final StreamController<Map<String, Object?>> c;
+  Isolate? iso;
+  final port = ReceivePort();
+  c = StreamController<Map<String, Object?>>(
+    onListen: () async {
+      port.listen((m) {
+        switch (m) {
+          case final Map<String, Object?> event:
+            c.add(event);
+          case _EventsEnd(:final code, :final message):
+            c.addError(IpcError(code, message));
+            port.close();
+            unawaited(c.close());
+        }
+      });
+      try {
+        iso = await Isolate.spawn(_eventsMain, (port.sendPort, args));
+      } on Object catch (e) {
+        c.addError(
+          IpcError(WindowsCodes.serviceUnavailable, 'events isolate: $e'),
+        );
+        port.close();
+        unawaited(c.close());
+      }
+    },
+    onCancel: () {
+      iso?.kill(priority: Isolate.immediate);
+      port.close();
+    },
+  );
+  return c.stream;
+}
+
+/// Конец потока событий: код и текст для журнала.
+class _EventsEnd {
+  _EventsEnd(this.code, this.message);
+
+  final String code;
+  final String message;
+}
+
+void _eventsMain((SendPort, _CallArgs) m) {
+  final (out, a) = m;
+  try {
+    final w = _Win32();
+    final h = _open(w, a);
+    try {
+      final hello = DateTime.now().add(Duration(milliseconds: a.timeoutMs));
+      _writeFrame(w, h, encodeFrame(helloRequest(1, a.build)), hello);
+      responseResult(_readFrame(w, h, hello), 1);
+      // Дальше — без срока: событие приходит, когда служба его шлёт; простой — опрос готовых байт раз в 50 мс.
+      final never = DateTime(9999);
+      while (true) {
+        final body = _readFrame(w, h, never, step: 50);
+        final Object? e;
+        try {
+          e = jsonDecode(utf8.decode(body));
+        } on FormatException catch (x) {
+          throw IpcError(
+            'ipc_frame_invalid',
+            'event is not json: ${x.message}',
+          );
+        }
+        if (e is! Map<String, Object?> || e['event'] is! String) {
+          throw IpcError('ipc_frame_invalid', 'event is not {event, data}');
+        }
+        out.send(e);
+      }
+    } finally {
+      w.closeHandle(h);
+    }
+  } on IpcError catch (e) {
+    out.send(_EventsEnd(e.code, e.message));
+  } on Object catch (e) {
+    out.send(_EventsEnd(WindowsCodes.serviceUnavailable, 'events failed: $e'));
   }
 }
 
@@ -401,13 +508,14 @@ void _writeFrame(_Win32 w, int h, Uint8List frame, DateTime deadline) {
   }
 }
 
-Uint8List _readFrame(_Win32 w, int h, DateTime deadline) {
-  final header = _readExact(w, h, 4, deadline);
-  return _readExact(w, h, frameLength(header), deadline);
+Uint8List _readFrame(_Win32 w, int h, DateTime deadline, {int step = 10}) {
+  final header = _readExact(w, h, 4, deadline, step);
+  return _readExact(w, h, frameLength(header), deadline, step);
 }
 
-/// Ровно [n] байт: ждать готовых байт (PeekNamedPipe, шаг 10 мс) до [deadline], затем ReadFile — он тогда не блокирует.
-Uint8List _readExact(_Win32 w, int h, int n, DateTime deadline) {
+/// Ровно [n] байт: ждать готовых байт (PeekNamedPipe, шаг [step] мс) до [deadline], затем ReadFile — он тогда не
+/// блокирует.
+Uint8List _readExact(_Win32 w, int h, int n, DateTime deadline, int step) {
   final out = Uint8List(n);
   final buf = calloc<Uint8>(n);
   final avail = calloc<Uint32>();
@@ -431,7 +539,7 @@ Uint8List _readExact(_Win32 w, int h, int n, DateTime deadline) {
             'no answer from the service before the deadline',
           );
         }
-        sleep(const Duration(milliseconds: 10));
+        sleep(Duration(milliseconds: step));
         continue;
       }
       final want = n - off < avail.value ? n - off : avail.value;

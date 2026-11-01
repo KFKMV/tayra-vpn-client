@@ -143,6 +143,7 @@ const serverErrorCodes = {
   'subscription_link_invalid',
   'subscription_required',
   'telegram_already_linked',
+  'telegram_app_attempt_invalid',
   'telegram_bot_unresolved',
   'telegram_code_not_sent',
   'telegram_data_invalid',
@@ -520,6 +521,8 @@ String? serverErrorText(
       return l.errorsSubscriptionRequired;
     case 'telegram_already_linked':
       return l.errorsTelegramAlreadyLinked;
+    case 'telegram_app_attempt_invalid':
+      return l.errorsTelegramAppAttemptInvalid;
     case 'telegram_bot_unresolved':
       return l.errorsTelegramBotUnresolved;
     case 'telegram_code_not_sent':

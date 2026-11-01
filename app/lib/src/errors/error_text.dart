@@ -221,6 +221,28 @@ String? _app(
       return l.errorIpcVersionMismatch;
     case 'ipc_client_rejected':
       return l.errorIpcClientRejected;
+    case 'kill_switch_failed':
+      return l.errorKillSwitchFailed;
+    case 'vpn_not_owner':
+      return l.errorVpnNotOwner;
+    case 'feed_source_invalid':
+      return l.errorFeedSourceInvalid;
+    // Стартовая лента упаковки бота службе Windows (feed.start, docs/05-errors.md, «Служба Windows»).
+    case 'start_feed_off':
+      return l.errorStartFeedOff;
+    case 'start_feed_invalid':
+      return l.errorStartFeedInvalid;
+    case 'start_feed_signature_invalid':
+      return l.errorStartFeedSignatureInvalid;
+    case 'start_feed_expired':
+      return l.errorStartFeedExpired;
+    // Вход на компьютере через браузер с возвратом на loopback (account/loopback_sign_in.dart).
+    case 'loopback_unavailable':
+      return l.errorLoopbackUnavailable;
+    case 'loopback_timeout':
+      return l.errorLoopbackTimeout;
+    case 'loopback_request_invalid':
+      return l.errorLoopbackRequestInvalid;
     // Несовпадение интерфейса и службы одной сборки (ошибка программы, а не пользователя): текст «что-то пошло не так
     // в VPN приложения», код и подробности — в журнале интерфейса.
     case 'ipc_hello_required' ||

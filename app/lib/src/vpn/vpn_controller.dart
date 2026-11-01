@@ -75,6 +75,42 @@ abstract interface class VpnBridge {
   Future<List<VpnEngine>> engines();
 }
 
+/// [VpnHold.reason] службы Windows: kill switch WFP держит без туннеля — интернет закрыт до подключения или «Отключить»
+/// (docs/08-windows-architecture.md, «Kill switch»). На Android такой причины нет.
+const killSwitchHoldReason = 'kill_switch';
+
+/// Мост, который сам приносит состояние службы потоком (Windows: канал событий службы TayraVpn, PipeVpnBridge), а не
+/// через [VpnStatusListener] Pigeon (Android). [VpnController.start] подписывается на него вместо Pigeon.
+abstract interface class VpnStatusEvents {
+  Stream<VpnStatus> statusEvents();
+
+  /// Новая лента службы (Windows: номер ленты `feed_rev` в состоянии сменился — мост перечитал её), как
+  /// [VpnStatusListener.onFeed] на Android.
+  Stream<FeedState> feedEvents();
+
+  /// Кем этот пользователь приходится владельцу устройства у службы (Windows: поле `owner` состояния).
+  ValueListenable<VpnOwner> get owner;
+}
+
+/// Кто управляет VPN этого компьютера (Windows: владелец устройства у службы — пользователь Windows, который передал ей
+/// устройство; docs/08, «Владелец устройства и другие пользователи Windows»).
+enum VpnOwner {
+  /// Владельца у платформы нет: VPN телефона — у приложения этого пользователя (Android).
+  notApplicable,
+
+  /// Служба ещё не ответила (или недоступна): неизвестно.
+  unknown,
+
+  /// Устройства у службы нет: его передаст тот, кто войдёт первым.
+  none,
+
+  /// Этот пользователь Windows — владелец.
+  self,
+
+  /// VPN настроил другой пользователь Windows: этому — только состояние.
+  other,
+}
+
 /// Откуда интерфейс берёт итоги проверок блокировки (VpnController; в тестах — заглушка; reports/block_report_intake.dart).
 /// Отказ — [VpnCommandError] с кодом.
 abstract interface class BlockReportSource {
@@ -88,6 +124,16 @@ abstract interface class WgKeySource {
   Future<String> wgPublicKey({required bool rotate});
 }
 
+/// Мост, служба которого принимает стартовую ленту упаковки бота только с подписью панели (Windows: `feed.start`,
+/// docs/08, «Вход на Windows»): подпись служба проверяет ключом своей сборки сама.
+abstract interface class StartFeedBridge {
+  Future<FeedState> handStartFeed(
+    Uint8List body, {
+    required int expires,
+    required String signature,
+  });
+}
+
 /// Лента native-v1 — у службы :vpn (docs/03-storage-and-secrets.md, «Лента в службе»): интерфейс передаёт ей источник
 /// и получает ленту для экранов. Отказ команды — [VpnCommandError] с кодом.
 abstract interface class FeedService {
@@ -97,6 +143,14 @@ abstract interface class FeedService {
 
   /// Запасной путь «Подключить»: лента, взятая интерфейсом своим клиентом API, — службе (docs/07, «Лента в службе»).
   Future<FeedState> handFeed(Uint8List body, String? etag);
+
+  /// Стартовая лента упаковки бота с подписью панели (Windows, [StartFeedBridge]); [expires] — срок упаковки, секунды
+  /// Unix. Мост без этого пути — [VpnCommandError] `start_feed_off`.
+  Future<FeedState> handStartFeed(
+    Uint8List body, {
+    required int expires,
+    required String signature,
+  });
 
   /// Последняя лента, которую сообщила служба (при привязке, по запросу и при каждой новой).
   ValueListenable<FeedState> get feed;
@@ -224,14 +278,44 @@ class VpnController extends ValueNotifier<VpnStatus>
   @override
   ValueListenable<FeedState> get feed => _feed;
 
-  /// Подписывается на состояния Kotlin и читает текущее состояние и ленту. [listen] = false — в тестах без движка.
+  /// Кто управляет VPN компьютера ([VpnOwner]): на Windows — от моста службы, на Android владельца нет
+  /// ([VpnOwner.notApplicable], без подстановки: у платформы этого понятия нет).
+  ValueListenable<VpnOwner> get owner => switch (_bridge) {
+    final VpnStatusEvents e => e.owner,
+    _ => _noOwner,
+  };
+  static final _noOwner = ValueNotifier(VpnOwner.notApplicable);
+
+  StreamSubscription<VpnStatus>? _events;
+  StreamSubscription<FeedState>? _feedEvents;
+
+  /// Подписывается на состояния службы (Android — Pigeon [VpnStatusListener], Windows — поток моста [VpnStatusEvents])
+  /// и читает текущее состояние и ленту. [listen] = false — в тестах без движка.
   Future<void> start({bool listen = true}) async {
-    if (listen) VpnStatusListener.setUp(this);
+    if (listen) {
+      if (_bridge case final VpnStatusEvents events) {
+        _events = events.statusEvents().listen(
+          onStatus,
+          onError: (Object e) => _log.error('vpn status events failed', e),
+        );
+        _feedEvents = events.feedEvents().listen(
+          onFeed,
+          onError: (Object e) => _log.error('vpn feed events failed', e),
+        );
+      } else {
+        VpnStatusListener.setUp(this);
+      }
+    }
     try {
       value = await _bridge.status();
-      _feed.value = await _bridge.feedState();
     } on PlatformException catch (e) {
       _log.error('vpn status is not available', e);
+    }
+    try {
+      _feed.value = await _bridge.feedState();
+    } on PlatformException catch (e) {
+      // Windows: ленту службы получает только владелец устройства (vpn_not_owner) — экраны без ленты, причина в журнале.
+      _log.error('vpn service feed is not available', e);
     }
   }
 
@@ -295,6 +379,28 @@ class VpnController extends ValueNotifier<VpnStatus>
   @override
   Future<FeedState> handFeed(Uint8List body, String? etag) async {
     final f = await _run('handFeed', () => _bridge.handFeed(body, etag));
+    _feed.value = f;
+    return f;
+  }
+
+  @override
+  Future<FeedState> handStartFeed(
+    Uint8List body, {
+    required int expires,
+    required String signature,
+  }) async {
+    final b = _bridge;
+    if (b is! StartFeedBridge) {
+      throw VpnCommandError(
+        'start_feed_off',
+        'this vpn service takes the start feed with handFeed, not signed',
+      );
+    }
+    final StartFeedBridge start = b as StartFeedBridge;
+    final f = await _run(
+      'handStartFeed',
+      () => start.handStartFeed(body, expires: expires, signature: signature),
+    );
     _feed.value = f;
     return f;
   }
@@ -423,6 +529,8 @@ class VpnController extends ValueNotifier<VpnStatus>
 
   @override
   void dispose() {
+    unawaited(_events?.cancel());
+    unawaited(_feedEvents?.cancel());
     _feed.dispose();
     super.dispose();
   }
