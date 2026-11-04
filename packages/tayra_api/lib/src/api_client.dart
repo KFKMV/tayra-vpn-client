@@ -300,15 +300,22 @@ class TayraApi {
     await _json('POST', '/v1/me/telegram/link', expect: {200}),
   );
 
-  /// `POST /v1/me/google/link` — попытка привязки Google к аккаунту сессии (как [googleStart]).
+  /// `POST /v1/me/google/link` — попытка привязки Google к аккаунту сессии (как [googleStart]; с [redirectUri] — возврат
+  /// на loopback приложения на компьютере, VPN-system docs/18, «Вход в приложение на компьютере»).
   Future<GoogleStart> googleLinkStart({
     required String challenge,
     required String state,
+    Uri? redirectUri,
   }) async => GoogleStart.fromJson(
     await _json(
       'POST',
       '/v1/me/google/link',
-      body: {'client': 'app', 'code_challenge': challenge, 'state': state},
+      body: {
+        'client': 'app',
+        'code_challenge': challenge,
+        'state': state,
+        'redirect_uri': ?redirectUri?.toString(),
+      },
       expect: {200},
     ),
   );

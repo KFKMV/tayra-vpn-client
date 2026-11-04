@@ -759,6 +759,11 @@ class _SignInScreenState extends State<SignInScreen>
                 controller: _email,
                 keyboardType: TextInputType.emailAddress,
                 autofillHints: const [AutofillHints.email],
+                // Enter (Windows) и «Готово» на клавиатуре телефона — то же, что «Получить код».
+                textInputAction: TextInputAction.go,
+                onSubmitted: (_) {
+                  if (!_busy) unawaited(_submit());
+                },
                 decoration: InputDecoration(labelText: l.signInEmailLabel),
               ),
             ],
@@ -772,6 +777,12 @@ class _SignInScreenState extends State<SignInScreen>
                     ? TextInputType.number
                     : TextInputType.text,
                 autofillHints: const [AutofillHints.oneTimeCode],
+                // Поле кода — сразу в фокусе; Enter — то же, что «Войти».
+                autofocus: true,
+                textInputAction: TextInputAction.go,
+                onSubmitted: (_) {
+                  if (!_busy) unawaited(_submit());
+                },
                 decoration: InputDecoration(
                   labelText: _step == _Step.code
                       ? l.signInCodeLabel

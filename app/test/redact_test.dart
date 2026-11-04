@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tayra_vpn/src/support/redact.dart';
 
@@ -73,18 +76,27 @@ void main() {
     expect(r.counts, isEmpty);
   });
 
-  test('type names of the service and core log stay, hosts do not', () {
-    final r = redactLog(
-      'TayraCore: *proxyman.InboundConfig is not registered in conf.Build() '
-      'java.io.IOException; dial Node.Example.Com and de.example.net',
-    );
-    expect(r.text, contains('*proxyman.InboundConfig is not registered'));
-    expect(r.text, contains('conf.Build()'));
-    expect(r.text, contains('java.io.IOException'));
-    expect(r.text, isNot(contains('Example.Com')));
-    expect(r.text, isNot(contains('example.net')));
-    expect(r.counts['host'], 2);
-  });
+  // Общие примеры (contract/redact/): redact_cases.json — копия примеров панели (VPN-system
+  // internal/clientreports/testdata/redact_cases.json, источник — панель; counts — замены по видам, как в ответе
+  // панели), redact_cases_client.json — примеры клиента. Имя хоста — меткой в любом регистре и алфавите («edge.example.CoM»
+  // — аудит 03.11.2026), остаются только места кода и пути по виду строки.
+  for (final name in ['redact_cases.json', 'redact_cases_client.json']) {
+    group('contract/redact/$name', () {
+      final file = jsonDecode(
+        File('../contract/redact/$name').readAsStringSync(),
+      ) as Map<String, dynamic>;
+      final cases = (file['cases'] as List).cast<Map<String, dynamic>>();
+      test('has cases', () => expect(cases, isNotEmpty));
+      for (final c in cases) {
+        test(c['name'] as String, () {
+          final r = redactLog(c['input'] as String);
+          expect(r.text, c['expected']);
+          final counts = c['counts'] as Map<String, dynamic>?;
+          if (counts != null) expect(r.counts, counts);
+        });
+      }
+    });
+  }
 
   test('tail keeps whole recent lines within the byte limit', () {
     final text = List.generate(10, (i) => 'строка $i').join('\n');

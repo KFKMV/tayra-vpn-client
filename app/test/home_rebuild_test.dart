@@ -71,7 +71,7 @@ void main() {
       await tester.pump();
       expect(find.byKey(const Key('vpn-preparing')), findsOneWidget);
       expect(
-        find.text('Connecting: getting the connection settings…'),
+        find.text('Getting the connection configuration…'),
         findsOneWidget,
       );
       final button = tester.widget<FilledButton>(

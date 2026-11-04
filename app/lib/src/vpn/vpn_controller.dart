@@ -79,6 +79,17 @@ abstract interface class VpnBridge {
 /// (docs/08-windows-architecture.md, «Kill switch»). На Android такой причины нет.
 const killSwitchHoldReason = 'kill_switch';
 
+/// [VpnHold.reason] службы Windows: kill switch держит с включения компьютера, пока VPN не подключится («Подключать VPN
+/// при включении компьютера», `kill_switch_reason: boot_connect`; решение владельца 03.11.2026, docs/08) — служба
+/// пробует снова, интернет возвращает «Отключить». Тот же kill switch, что [killSwitchHoldReason], со своим текстом и
+/// предупреждением, которое показывается всегда (notifications.dart).
+const killSwitchBootHoldReason = 'kill_switch_boot';
+
+/// Kill switch службы Windows держит без туннеля — по любой причине ([killSwitchHoldReason],
+/// [killSwitchBootHoldReason]): интернет компьютера закрыт до подключения или «Отключить».
+bool isKillSwitchHold(VpnHold? h) =>
+    h?.reason == killSwitchHoldReason || h?.reason == killSwitchBootHoldReason;
+
 /// Мост, который сам приносит состояние службы потоком (Windows: канал событий службы TayraVpn, PipeVpnBridge), а не
 /// через [VpnStatusListener] Pigeon (Android). [VpnController.start] подписывается на него вместо Pigeon.
 abstract interface class VpnStatusEvents {

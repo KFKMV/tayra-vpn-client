@@ -15,7 +15,7 @@ const (
 	LevelDelegation     = "delegation"
 )
 
-// ClientIdentity — кто подключился к каналу (Windows: identity_windows.go). Собирается после первого кадра:
+// ClientIdentity — кто подключился к каналу (Windows: identity_windows.go). Собирается после заголовка первого кадра:
 // GetNamedPipeClientProcessId → процесс (путь образа, сессия ProcessIdToSessionId); ImpersonateNamedPipeClient →
 // OpenThreadToken → RevertToSelf → пользователь, сессия и уровень олицетворения токена; WTSQueryUserToken → пользователь
 // этой сессии.
@@ -46,13 +46,18 @@ type ClientPolicy struct {
 	Image string
 	// Tool — полный путь tayra-service.exe (os.Executable службы); "" — команда администратора не принимается.
 	Tool string
+	// Publisher — проверка издателя образа интерфейса (Signing.ClientCheck: WinVerifyTrust и тот же издатель, что у
+	// службы) в подписанной сборке; nil — неподписанная сборка, издатель не проверяется (строка журнала при запуске).
+	// Команда администратора — тот же файл, что служба: её подпись проверена при запуске службы.
+	Publisher func(image string) error
 }
 
 // Check — клиент принят (nil) или причина отказа для журнала службы. В причине нет SID и полного пути клиента: только
 // имя файла, номера сессий и уровень — этого хватает поддержке, а лишнего о пользователе журнал не хранит.
 //
-// Подписи нет (до OV-сертификата): издатель Tayra.exe не проверяется (WinVerifyTrust — в плане, docs/08). Путь
-// образа защищает ACL Program Files: обычный пользователь подменить Tayra.exe там не может.
+// Издатель Tayra.exe проверяется только в подписанной сборке (Publisher, signing.go) — последним шагом, после
+// дешёвых проверок. В неподписанной путь образа защищает ACL Program Files: обычный пользователь подменить Tayra.exe
+// там не может.
 func (p ClientPolicy) Check(id ClientIdentity) error {
 	if p.Image == "" {
 		return errors.New("client policy has no image path")
@@ -78,6 +83,11 @@ func (p ClientPolicy) Check(id ClientIdentity) error {
 	}
 	if !strings.EqualFold(id.TokenUser, id.SessionUser) {
 		return fmt.Errorf("client user is not the user of session %d", id.ProcessSession)
+	}
+	if p.Publisher != nil && !tool {
+		if err := p.Publisher(id.Image); err != nil {
+			return fmt.Errorf("client image %q: %w", baseName(id.Image), err)
+		}
 	}
 	return nil
 }

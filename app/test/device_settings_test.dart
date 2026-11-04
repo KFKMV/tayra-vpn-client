@@ -85,9 +85,9 @@ void main() {
       expect(h.bridge.serviceSettings.last.blockNotice, isTrue);
       final tile = find.byKey(const Key('vpn_block_notice'));
       await scrollTo(tester, tile);
-      expect(find.text('Show the app blocking notification'), findsOneWidget);
+      expect(find.text('Internet blocking notification'), findsOneWidget);
       expect(
-        find.textContaining('Android requires an ongoing notification'),
+        find.textContaining('Android shows an ongoing notification'),
         findsOneWidget,
       );
       await tester.tap(tile);
@@ -105,7 +105,7 @@ void main() {
   );
 
   testWidgets(
-    'sections “Sites and addresses” and “Apps”: checkboxes, lists only under switched-on modes',
+    'sections “Sites and addresses” and “Apps”: checkboxes, lists under every mode, switched on or off',
     (tester) async {
       await openDeviceSettings(
         tester,
@@ -119,8 +119,14 @@ void main() {
       expect(find.text('Sites and addresses'), findsOneWidget);
       final vpnOn = find.byKey(const Key('setting-vpn_routes_on'));
       expect(tester.widget<CheckboxListTile>(vpnOn).value, isFalse);
-      // Список выключенного режима хранится, но строки под галочкой нет.
-      expect(find.byKey(const Key('setting-vpn_routes')), findsNothing);
+      // Список выключенного режима хранится и виден под галочкой: его можно посмотреть и подготовить заранее.
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('setting-vpn_routes')),
+          matching: find.text('1 entry'),
+        ),
+        findsOneWidget,
+      );
       expect(
         tester
             .widget<CheckboxListTile>(
@@ -138,11 +144,64 @@ void main() {
       );
       await scrollTo(tester, find.byKey(const Key('section-apps')));
       expect(find.byKey(const Key('setting-vpn_apps_on')), findsOneWidget);
-      expect(find.byKey(const Key('setting-vpn_apps')), findsNothing);
+      expect(find.byKey(const Key('setting-vpn_apps')), findsOneWidget);
       // Остальные настройки панели — в «Других настройках».
       await scrollTo(tester, find.byKey(const Key('section-more')));
       await scrollTo(tester, find.byKey(const Key('setting-protocol')));
       expect(find.byKey(const Key('setting-protocol')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'the list of a switched-off mode is edited in advance: only the list is saved, the mode stays off',
+    (tester) async {
+      final p = panelWith({
+        'direct_routes_on': false,
+        'direct_routes': <String>[],
+      });
+      final h = await openDeviceSettings(tester, p);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('setting-direct_routes')),
+          matching: find.text('0 entries'),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const Key('setting-direct_routes')));
+      await tester.pumpAndSettle();
+      // Режим выключен — подсказки «если список будет пустым, … выключится» нет: выключать нечего.
+      expect(
+        find.text('An empty list will turn off “Sites outside VPN”.'),
+        findsNothing,
+      );
+      await tester.enterText(
+        find.byKey(const Key('list-input')),
+        'bank.example.kz',
+      );
+      await tester.tap(find.byKey(const Key('list-save')));
+      await tester.pumpAndSettle();
+      expect(p.lastBody('PATCH /v1/devices/11/settings'), {
+        'direct_routes': ['bank.example.kz'],
+      });
+      expect(
+        h.services.account.deviceInfo!.settings['direct_routes_on'],
+        isFalse,
+      );
+      expect(
+        tester
+            .widget<CheckboxListTile>(
+              find.byKey(const Key('setting-direct_routes_on')),
+            )
+            .value,
+        isFalse,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('setting-direct_routes')),
+          matching: find.text('1 entry'),
+        ),
+        findsOneWidget,
+      );
     },
   );
 
@@ -301,7 +360,7 @@ void main() {
     expect(p.requests('PATCH /v1/devices/11/settings'), isEmpty);
     expect(
       find.text(
-        '“Selected apps outside VPN” is not turned on: nothing was selected.',
+        '“Selected apps outside VPN” was not enabled. Add items to its list first.',
       ),
       findsOneWidget,
     );
@@ -411,7 +470,7 @@ void main() {
       // Полевой отчёт 0.1.4: подсказка вместо запрета, «Сохранить» доступно и с пустым списком.
       expect(
         find.text(
-          'If the list is empty, “Only selected sites through VPN” turns off.',
+          'An empty list will turn off “Only selected sites through VPN”.',
         ),
         findsOneWidget,
       );
@@ -430,7 +489,14 @@ void main() {
         findsOneWidget,
       );
       expect(h.services.account.deviceInfo!.settings['vpn_routes_on'], isFalse);
-      expect(find.byKey(const Key('setting-vpn_routes')), findsNothing);
+      // Режим выключен, строка его списка остаётся — пустой.
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('setting-vpn_routes')),
+          matching: find.text('0 entries'),
+        ),
+        findsOneWidget,
+      );
     },
   );
 
@@ -454,7 +520,7 @@ void main() {
       await tester.pumpAndSettle();
       // «Сайты мимо VPN» тоже нужен непустой список (0.1.7: «Мимо VPN — 0 записей» при включённом) — подсказка есть.
       expect(
-        find.text('If the list is empty, “Sites outside VPN” turns off.'),
+        find.text('An empty list will turn off “Sites outside VPN”.'),
         findsOneWidget,
       );
       await tester.enterText(find.byKey(const Key('list-input')), '2ip.io');
@@ -489,7 +555,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         find.text(
-          'If the list is empty, “Only selected apps through VPN” turns off.',
+          'An empty list will turn off “Only selected apps through VPN”.',
         ),
         findsOneWidget,
       );
@@ -520,7 +586,7 @@ void main() {
       expect(find.byKey(const Key('list-input')), findsNothing);
       expect(
         find.text(
-          '“Only selected sites through VPN” is not turned on: nothing was selected.',
+          '“Only selected sites through VPN” was not enabled. Add items to its list first.',
         ),
         findsOneWidget,
       );
@@ -571,7 +637,7 @@ void main() {
         'lan_bypass': false,
       });
       expect(
-        find.textContaining('Settings saved. They apply on the next'),
+        find.textContaining('Settings saved. They will take effect the next'),
         findsNothing,
       );
       h.bridge.controller!.onStatus(
@@ -586,26 +652,27 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(
-        find.text(
-          'Settings applied: the VPN was rebuilt without disconnecting.',
-        ),
+        find.text('Settings applied. VPN is using the updated configuration.'),
         findsOneWidget,
       );
     },
   );
 
-  testWidgets('with the VPN off: “They apply on the next connection”', (
-    tester,
-  ) async {
-    final p = panelWith();
-    await openDeviceSettings(tester, p);
-    await tester.tap(find.byKey(const Key('setting-lan_bypass')));
-    await tester.pumpAndSettle();
-    expect(
-      find.text('Settings saved. They apply on the next connection.'),
-      findsOneWidget,
-    );
-  });
+  testWidgets(
+    'with the VPN off: “They will take effect the next time you connect”',
+    (tester) async {
+      final p = panelWith();
+      await openDeviceSettings(tester, p);
+      await tester.tap(find.byKey(const Key('setting-lan_bypass')));
+      await tester.pumpAndSettle();
+      expect(
+        find.text(
+          'Settings saved. They will take effect the next time you connect.',
+        ),
+        findsOneWidget,
+      );
+    },
+  );
 
   testWidgets(
     '“No internet” with its own list; an app moved from “Apps through VPN” is named; the kill switch is a toggle',

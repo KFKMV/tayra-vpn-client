@@ -26,9 +26,10 @@ type Conn interface {
 	SetReadDeadline(t time.Time) error
 }
 
-// VerifyFunc — проверка клиента после первого прочитанного кадра (на Windows олицетворение клиента возможно только
-// после чтения из канала): кто он (Caller) — клиент принят, ошибка — причина отказа для журнала службы. Клиент получает
-// только код ipc_client_rejected.
+// VerifyFunc — проверка клиента после заголовка первого кадра (на Windows олицетворение клиента возможно только после
+// чтения из канала, и 4 байт заголовка для этого хватает): кто он (Caller) — клиент принят, ошибка — причина отказа для
+// журнала службы. Клиент получает только код ipc_client_rejected. Тело первого кадра служба читает только у принятого
+// клиента (handshake).
 type VerifyFunc func() (Caller, error)
 
 // Access — кто из принятых клиентов может вызывать метод и кем он приходится владельцу устройства (Owner у службы).
@@ -60,6 +61,10 @@ type Server struct {
 	methods map[string]Handler
 	base    Status
 	access  Access
+	// budget — память под тела запросов всех соединений (RequestBudget); bodyTimeout — срок тела кадра после заголовка
+	// (FrameBodyTimeout). Тесты ставят свои.
+	budget      *frameBudget
+	bodyTimeout time.Duration
 
 	mu   sync.Mutex
 	vpn  func() service.Status
@@ -91,7 +96,7 @@ func NewServer(o ServerOptions) (*Server, error) {
 		return nil, fmt.Errorf("ipc server: engines: %w", err)
 	}
 	s := &Server{log: o.Log, build: o.Build, signed: o.Signed, hello: o.HelloTimeout, access: o.Access,
-		subs: map[*subscriber]struct{}{}}
+		budget: newFrameBudget(RequestBudget), bodyTimeout: FrameBodyTimeout, subs: map[*subscriber]struct{}{}}
 	s.base = Status{Status: service.Status{State: service.StateDisconnected, KillSwitch: service.KillSwitchOff,
 		Variants: []service.Variant{}}, Core: coreinfo.Version, Build: o.Build, Protocol: ProtocolVersion, Engines: engines}
 	s.methods = map[string]Handler{
@@ -159,41 +164,123 @@ func (s *Server) ServeCmd(ctx context.Context, c Conn, verify VerifyFunc) error 
 	}
 	cctx := context.WithValue(ctx, callerKey{}, caller)
 	for {
-		body, err := ReadFrame(c)
+		body, release, err := s.readRequest(c)
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
 		var fe *Error
 		if errors.As(err, &fe) {
-			// Длина вне предела: тело не прочитано, следующего кадра в потоке не найти — ответ и закрытие.
+			// Длина вне предела или памяти нет: тело не прочитано, следующего кадра в потоке не найти — ответ и закрытие.
 			return errors.Join(fe, s.reply(c, 0, nil, fe))
 		}
 		if err != nil {
 			return err
 		}
-		req, rerr := decodeRequest(body)
-		if rerr != nil {
-			if err := s.reply(c, req.ID, nil, rerr); err != nil {
-				return err
-			}
-			continue
-		}
-		var out any
-		var herr error
-		switch h, ok := s.methods[req.Method]; {
-		case req.Method == MethodHello:
-			herr = errorf(CodeHelloRequired, "hello is done once per connection")
-		case !ok:
-			herr = errorf(CodeMethodUnknown, "method %q is not in protocol %d", req.Method, ProtocolVersion)
-		default:
-			if herr = s.access.Allow(caller, req.Method); herr == nil {
-				out, herr = s.call(cctx, req, h)
-			}
-		}
-		if err := s.reply(c, req.ID, out, herr); err != nil {
+		err = s.serveRequest(cctx, c, caller, body)
+		release()
+		if err != nil {
 			return err
 		}
 	}
+}
+
+// serveRequest — один запрос канала команд: разбор (предел метода — decodeRequest), права, обработчик, ответ. Ошибка —
+// только сбой ответа (соединение тогда закрывается); отказ запроса уходит клиенту ответом, соединение живо.
+func (s *Server) serveRequest(ctx context.Context, c Conn, caller Caller, body []byte) error {
+	req, rerr := decodeRequest(body)
+	if rerr != nil {
+		return s.reply(c, req.ID, nil, rerr)
+	}
+	var out any
+	var herr error
+	switch h, ok := s.methods[req.Method]; {
+	case req.Method == MethodHello:
+		herr = errorf(CodeHelloRequired, "hello is done once per connection")
+	case !ok:
+		herr = errorf(CodeMethodUnknown, "method %q is not in protocol %d", req.Method, ProtocolVersion)
+	default:
+		if herr = s.access.Allow(caller, req.Method); herr == nil {
+			out, herr = s.call(ctx, req, h)
+		}
+	}
+	return s.reply(c, req.ID, out, herr)
+}
+
+// readRequest — следующий запрос после hello: заголовок, предел самого большого запроса (MaxStartFeedFrame; предел
+// метода проверяет decodeRequest), память из бюджета и тело за bodyTimeout. release — вернуть память бюджета (после
+// ответа). *Error — ответить и закрыть соединение: тело не прочитано.
+func (s *Server) readRequest(c Conn) (body []byte, release func(), err error) {
+	n, err := ReadFrameHeader(c)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := CheckFrameLength(n, MaxStartFeedFrame); err != nil {
+		return nil, nil, err
+	}
+	if err := c.SetReadDeadline(time.Now().Add(s.bodyTimeout)); err != nil {
+		return nil, nil, fmt.Errorf("frame body deadline: %w", err)
+	}
+	body, release, err = s.readBody(c, n)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := c.SetReadDeadline(time.Time{}); err != nil {
+		release()
+		return nil, nil, fmt.Errorf("clear frame body deadline: %w", err)
+	}
+	return body, release, nil
+}
+
+// readBody — тело кадра длины n (предел уже проверен) в памяти из бюджета: памяти нет — *Error с CodeFrameTooLarge,
+// тело не читается. release — вернуть память.
+func (s *Server) readBody(c Conn, n int) ([]byte, func(), error) {
+	if used, ok := s.budget.take(n); !ok {
+		return nil, nil, errorf(CodeFrameTooLarge, "no memory for a request of %d bytes now: %d of %d bytes are held by "+
+			"other requests", n, used, s.budget.total)
+	}
+	release := func() { s.budget.give(n) }
+	body, err := ReadFrameBody(c, n)
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	return body, release, nil
+}
+
+// frameBudget — общий бюджет памяти под тела запросов всех соединений обоих каналов (RequestBudget): без него 32
+// соединения (maxConns на канал) держали бы 32 предела кадра сразу. Не ждёт: памяти нет — отказ (readBody).
+type frameBudget struct {
+	total int
+
+	mu   sync.Mutex
+	used int
+}
+
+func newFrameBudget(total int) *frameBudget { return &frameBudget{total: total} }
+
+// take — занять n байт; нет — false и сколько занято сейчас.
+func (b *frameBudget) take(n int) (int, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.used+n > b.total {
+		return b.used, false
+	}
+	b.used += n
+	return b.used, true
+}
+
+// give — вернуть n байт.
+func (b *frameBudget) give(n int) {
+	b.mu.Lock()
+	b.used -= n
+	b.mu.Unlock()
+}
+
+// inUse — сколько занято (тесты: после соединений бюджет пуст).
+func (b *frameBudget) inUse() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.used
 }
 
 // ServeEvents — канал событий: hello с проверкой клиента, затем событие status сразу и каждое PublishStatus и Publish
@@ -225,11 +312,12 @@ func (s *Server) ServeEvents(ctx context.Context, c Conn, verify VerifyFunc) err
 	}
 	closed := make(chan error, 1)
 	go func() {
-		_, err := ReadFrame(c)
+		// Только заголовок: тело кадра клиента здесь не нужно и не читается (память под него не берётся).
+		n, err := ReadFrameHeader(c)
 		if errors.Is(err, io.EOF) {
 			err = nil
 		} else if err == nil {
-			err = errors.New("events channel is one-way: the client sent a frame after hello")
+			err = fmt.Errorf("events channel is one-way: the client sent a frame of %d bytes after hello (not read)", n)
 		}
 		closed <- err
 	}()
@@ -328,27 +416,39 @@ func (e *RejectedError) Error() string {
 
 func (e *RejectedError) Unwrap() []error { return []error{e.Reason, e.ReplyErr} }
 
-// handshake — первый кадр, проверка клиента, затем hello; ответ — кто клиент. Порядок намеренный: клиент, которого
-// служба не приняла, не узнаёт даже версий (ответ — только ipc_client_rejected).
+// handshake — заголовок первого кадра, проверка клиента, затем тело и hello; ответ — кто клиент. Порядок намеренный:
+// клиент, которого служба не приняла, не узнаёт даже версий (ответ — только ipc_client_rejected), а память под тело
+// первого кадра (не больше MaxHelloFrame, из бюджета) служба берёт только у принятого клиента: до проверки канал
+// открыт любому локальному интерактивному пользователю (PipeSDDL). Номер hello до проверки неизвестен — ответ отказа
+// с id 0 (интерфейс берёт код ошибки раньше номера).
 func (s *Server) handshake(c Conn, verify VerifyFunc) (Caller, error) {
 	var none Caller
 	if err := c.SetReadDeadline(time.Now().Add(s.hello)); err != nil {
 		return none, fmt.Errorf("hello deadline: %w", err)
 	}
-	body, err := ReadFrame(c)
+	n, err := ReadFrameHeader(c)
 	if err != nil {
-		var fe *Error
-		if errors.As(err, &fe) {
-			return none, errors.Join(fe, s.reply(c, 0, nil, fe))
-		}
 		return none, fmt.Errorf("no hello within %s: %w", s.hello, err)
 	}
-	req, rerr := decodeRequest(body)
 	caller, verr := verify()
 	if verr != nil {
-		werr := s.reply(c, req.ID, nil, errorf(CodeClientRejected, "the vpn service did not accept this client"))
+		werr := s.reply(c, 0, nil, errorf(CodeClientRejected, "the vpn service did not accept this client"))
 		return none, &RejectedError{Reason: verr, ReplyErr: werr}
 	}
+	var fe *Error
+	if err := CheckFrameLength(n, MaxHelloFrame); errors.As(err, &fe) {
+		return none, errors.Join(fe, s.reply(c, 0, nil, fe))
+	}
+	// Срок тела hello — тот же срок hello (стоит с начала соединения).
+	body, release, err := s.readBody(c, n)
+	if errors.As(err, &fe) {
+		return none, errors.Join(fe, s.reply(c, 0, nil, fe))
+	}
+	if err != nil {
+		return none, fmt.Errorf("no hello within %s: %w", s.hello, err)
+	}
+	defer release()
+	req, rerr := decodeRequest(body)
 	if rerr != nil {
 		return none, errors.Join(rerr, s.reply(c, req.ID, nil, rerr))
 	}
@@ -436,15 +536,24 @@ func isAlreadyClosed(err error) bool {
 	return errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed) || errors.Is(err, io.ErrClosedPipe)
 }
 
-// decodeRequest — запрос строго: незнакомое поле, нет method — ipc_frame_invalid. id возвращается, если разобрался, —
-// для ответа с тем же id.
+// decodeRequest — запрос строго: незнакомое поле, нет method — ipc_frame_invalid; тело больше предела своего метода
+// (MaxRequestFrameFor) — ipc_frame_too_large, до полного разбора (params большого запроса не копируются). id
+// возвращается, если разобрался, — для ответа с тем же id.
 func decodeRequest(body []byte) (Request, *Error) {
 	var req Request
+	var probe struct {
+		ID     uint64 `json:"id"`
+		Method string `json:"method"`
+	}
+	probed := json.Unmarshal(body, &probe) == nil
+	if probed {
+		req.ID = probe.ID
+	}
+	if limit := MaxRequestFrameFor(probe.Method); len(body) > limit {
+		return req, errorf(CodeFrameTooLarge, "request %q of %d bytes (limit %d)", probe.Method, len(body), limit)
+	}
 	if err := strictDecode(body, &req); err != nil {
-		var probe struct {
-			ID uint64 `json:"id"`
-		}
-		if json.Unmarshal(body, &probe) == nil {
+		if probed {
 			req.ID = probe.ID
 		}
 		return req, errorf(CodeFrameInvalid, "request: %v", err)

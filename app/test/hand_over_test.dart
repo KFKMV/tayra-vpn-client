@@ -26,13 +26,13 @@ void main() {
   for (final (lang, state, line, connect) in [
     (
       'en',
-      'VPN handed over to another app',
+      'Android disconnected Tayra VPN',
       'Tayra does not reconnect by itself',
       'Connect',
     ),
     (
       'ru',
-      'VPN передан другому приложению',
+      'Android отключил VPN Tayra',
       'Tayra не подключается сама, чтобы не мешать ему',
       'Подключить',
     ),
@@ -131,9 +131,9 @@ void main() {
       await tester.pumpAndSettle();
       final tile = find.byKey(const Key('vpn_connect_on_boot'));
       await tester.scrollUntilVisible(tile, 200);
-      expect(find.text('Connect when the phone starts'), findsOneWidget);
+      expect(find.text('Connect VPN when the phone starts'), findsOneWidget);
       expect(
-        find.textContaining('This replaces Android’s “Always-on VPN”'),
+        find.textContaining('Tayra will not replace another active VPN'),
         findsOneWidget,
       );
       expect(tester.widget<SwitchListTile>(tile).value, isFalse);

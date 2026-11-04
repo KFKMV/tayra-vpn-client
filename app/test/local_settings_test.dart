@@ -27,7 +27,11 @@ void main() {
   test('defaults are written explicitly on first start and logged', () async {
     final backend = MemorySettingsBackend();
     final log = AppLog();
-    final s = await LocalSettingsStore.open(backend, localSettingSpecs, log);
+    final s = await LocalSettingsStore.open(
+      backend,
+      localSettingSpecsFor(windows: false),
+      log,
+    );
     expect(backend.data, {
       'theme_mode': 'system',
       'language': 'system',
@@ -154,5 +158,88 @@ void main() {
         throwsArgumentError,
       );
     }
+  });
+
+  test('windows settings (W3): only on windows, defaults written explicitly at first start, kept after a restart', () async {
+    final windowsKeys = {
+      'windows_close_to_tray': 'true',
+      'windows_tray_notice_shown': 'false',
+      'windows_autostart': 'false',
+      'notify_vpn_connected': 'true',
+      'notify_vpn_lost': 'true',
+      'notify_kill_switch': 'true',
+      'notify_vpn_reconnected': 'true',
+    };
+    // Android: настроек Windows нет ни в хранилище, ни в спецификации.
+    final android = MemorySettingsBackend();
+    await LocalSettingsStore.open(
+      android,
+      localSettingSpecsFor(windows: false),
+      AppLog(),
+    );
+    expect(
+      android.data.keys.toSet().intersection(windowsKeys.keys.toSet()),
+      isEmpty,
+    );
+    // Windows: значения по умолчанию записаны явно и видны в журнале.
+    final backend = MemorySettingsBackend();
+    final log = AppLog();
+    final s = await LocalSettingsStore.open(
+      backend,
+      localSettingSpecsFor(windows: true),
+      log,
+    );
+    for (final MapEntry(:key, :value) in windowsKeys.entries) {
+      expect(backend.data[key], value, reason: key);
+      expect(
+        log.entries.map((e) => e.message),
+        contains('local setting default written: $key=$value'),
+      );
+    }
+    // «Подключать VPN при включении компьютера» — та же настройка, что на Android, и она не зависит от автозапуска.
+    expect(backend.data['vpn_connect_on_boot'], 'false');
+    final on = await s.set('windows_autostart', 'true');
+    expect(on.switchedOff, isEmpty);
+    expect(s.toggle('vpn_connect_on_boot'), isFalse);
+    await s.set('vpn_connect_on_boot', 'true');
+    expect(s.toggle('windows_autostart'), isTrue);
+    await s.set('windows_autostart', 'false');
+    expect(s.toggle('vpn_connect_on_boot'), isTrue);
+    await s.set('notify_vpn_reconnected', 'false');
+    await s.set('windows_close_to_tray', 'false');
+    // Перезапуск: значения — из хранилища, без подстановок.
+    final log2 = AppLog();
+    final again = await LocalSettingsStore.open(
+      backend,
+      localSettingSpecsFor(windows: true),
+      log2,
+    );
+    expect(again.toggle('vpn_connect_on_boot'), isTrue);
+    expect(again.toggle('windows_autostart'), isFalse);
+    expect(again.toggle('notify_vpn_reconnected'), isFalse);
+    expect(again.toggle('windows_close_to_tray'), isFalse);
+    expect(
+      log2.entries.where(
+        (e) => e.message.startsWith('local setting default written'),
+      ),
+      isEmpty,
+    );
+  });
+
+  test('settings of older versions (notify_update) are removed at start with a log line', () async {
+    final backend = MemorySettingsBackend({'notify_update': 'false'});
+    final log = AppLog();
+    await LocalSettingsStore.open(
+      backend,
+      localSettingSpecsFor(windows: true),
+      log,
+    );
+    expect(backend.data.containsKey('notify_update'), isFalse);
+    expect(
+      log.entries.map((e) => e.message),
+      contains(
+        'local setting notify_update=false of an older version removed: the setting no longer exists',
+      ),
+    );
   });
 }

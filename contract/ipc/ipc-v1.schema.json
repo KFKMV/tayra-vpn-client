@@ -2,9 +2,15 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tayravpn.com/contract/ipc/ipc-v1.schema.json",
   "title": "Tayra Windows IPC, protocol 1",
-  "description": "Messages between Tayra.exe and the TayraVpn service over \\\\.\\pipe\\TayraVpn\\cmd and \\\\.\\pipe\\TayraVpn\\events. Frame: uint32 little-endian body length (1..16777216), then the UTF-8 JSON body. See README.md.",
+  "description": "Messages between Tayra.exe and the TayraVpn service over \\\\.\\pipe\\TayraVpn\\cmd and \\\\.\\pipe\\TayraVpn\\events. Frame: uint32 little-endian body length, then the UTF-8 JSON body. Limits: service frames (responses, events) 1..16777216 (x-max-frame); the first client frame (hello) 1..4096 (x-max-hello-frame); later requests 1..16384 (x-max-request-frame) except the methods in x-max-request-frame-by-method; request bodies of all connections together hold at most x-request-budget bytes. See README.md.",
   "x-protocol": 1,
   "x-max-frame": 16777216,
+  "x-max-hello-frame": 4096,
+  "x-max-request-frame": 16384,
+  "x-max-request-frame-by-method": {
+    "feed.start": 12582912
+  },
+  "x-request-budget": 16777216,
   "x-pipes": {
     "cmd": "\\\\.\\pipe\\TayraVpn\\cmd",
     "events": "\\\\.\\pipe\\TayraVpn\\events"
@@ -35,7 +41,12 @@
         "feed.refresh",
         "log.read",
         "log.retention",
-        "feed.start"
+        "feed.start",
+        "boot.connect",
+        "update.check",
+        "update.install",
+        "update.cancel",
+        "update.state"
       ]
     },
     "eventName": {
@@ -57,7 +68,22 @@
         "start_feed_off",
         "start_feed_invalid",
         "start_feed_signature_invalid",
-        "start_feed_expired"
+        "start_feed_expired",
+        "update_off",
+        "update_busy",
+        "update_not_available",
+        "update_list_unavailable",
+        "update_list_invalid",
+        "update_list_signature_invalid",
+        "update_list_wrong_app",
+        "update_list_expired",
+        "update_list_rollback",
+        "update_download_failed",
+        "update_storage_failed",
+        "update_size_mismatch",
+        "update_hash_mismatch",
+        "update_signature_invalid",
+        "update_installer_failed"
       ]
     },
     "request": {
@@ -168,6 +194,63 @@
             "properties": {
               "params": {
                 "$ref": "#/$defs/feedStartParams"
+              }
+            },
+            "required": [
+              "params"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "boot.connect"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "$ref": "#/$defs/bootConnectParams"
+              }
+            },
+            "required": [
+              "params"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "update.check"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "$ref": "#/$defs/updateCheckParams"
+              }
+            },
+            "required": [
+              "params"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "update.install"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "$ref": "#/$defs/updateInstallParams"
               }
             },
             "required": [
@@ -334,7 +417,8 @@
           "enum": [
             "connection_lost",
             "service_restarted",
-            "remove_failed"
+            "remove_failed",
+            "boot_connect"
           ]
         },
         "feed_source": {
@@ -633,6 +717,44 @@
         }
       }
     },
+    "bootConnectParams": {
+      "description": "boot.connect: vpn_connect_on_boot of the app (only the device owner). The service keeps it in state\\boot_connect and connects by itself at its first start after Windows starts.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "bootConnectResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "changed"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "The setting the service keeps now."
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "problem": {
+          "type": "string",
+          "description": "The saved setting of the service was damaged or missing before this call (reason without paths or keys); the call wrote the setting again. The app warns the user."
+        },
+        "recovered": {
+          "type": "boolean",
+          "description": "With problem: the service had used the last good copy of the setting (otherwise the default, off)."
+        }
+      }
+    },
     "feedStartParams": {
       "description": "feed.start: the start feed of the Telegram bot sign-in package with the panel signature (Ed25519 over \"tayra-start-feed-v1\\n\" + the device feed url of the service + \"\\n\" + expires + \"\\n\" + the feed bytes). The service checks it with the keys of its build; the result is feedResult. Only the device owner.",
       "type": "object",
@@ -655,6 +777,162 @@
         "sig": {
           "type": "string",
           "description": "Ed25519 signature, base64url without padding"
+        }
+      }
+    },
+    "updateCheckParams": {
+      "description": "update.check: the channel of the app setting update_channel. The service fetches and verifies windows/versions.json itself; the result is the state right after the start, the outcome comes in update.state.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "channel"
+      ],
+      "properties": {
+        "channel": {
+          "enum": [
+            "stable",
+            "beta"
+          ]
+        }
+      }
+    },
+    "updateInstallParams": {
+      "description": "update.install: the release the last check offered (channel and version_code). The service downloads the installer into its own folder, verifies size, SHA-256 and (where required) Authenticode and starts it silently; no address or path comes over the pipe.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "channel",
+        "version_code"
+      ],
+      "properties": {
+        "channel": {
+          "enum": [
+            "stable",
+            "beta"
+          ]
+        },
+        "version_code": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "updateRelease": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "version_code",
+        "published",
+        "size_bytes",
+        "sha256",
+        "authenticode"
+      ],
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "version_code": {
+          "type": "integer"
+        },
+        "published": {
+          "type": "string",
+          "description": "YYYY-MM-DD"
+        },
+        "size_bytes": {
+          "type": "integer"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "authenticode": {
+          "enum": [
+            "signed",
+            "unsigned"
+          ]
+        },
+        "notes": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Release notes by language, as in the signed list."
+        }
+      }
+    },
+    "updateState": {
+      "description": "update.state (and the answers of update.check, update.install, update.cancel). A failure keeps the phase the action started from and sets error.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "phase",
+        "channel",
+        "installed_code",
+        "release",
+        "received",
+        "from_mirror",
+        "error",
+        "checked_at_ms",
+        "authenticode"
+      ],
+      "properties": {
+        "phase": {
+          "enum": [
+            "off",
+            "idle",
+            "checking",
+            "up_to_date",
+            "available",
+            "downloading",
+            "verifying",
+            "installing"
+          ]
+        },
+        "channel": {
+          "type": "string",
+          "description": "The channel of the last check; empty before it."
+        },
+        "installed_code": {
+          "type": "integer",
+          "description": "Build number of this service (+N of app/pubspec.yaml); 0 — not a CI build, updates off."
+        },
+        "release": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/updateRelease"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "received": {
+          "type": "integer",
+          "description": "Installer bytes downloaded."
+        },
+        "from_mirror": {
+          "type": "boolean",
+          "description": "The download goes from the mirror, not from dl.tayravpn.com."
+        },
+        "error": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/error"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "checked_at_ms": {
+          "type": "integer"
+        },
+        "authenticode": {
+          "enum": [
+            "required",
+            "if_signed"
+          ],
+          "description": "required — a signed build installs only a release signed by its own publisher; if_signed — an unsigned build checks Authenticode only of a signed release."
         }
       }
     }

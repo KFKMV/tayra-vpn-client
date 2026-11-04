@@ -395,7 +395,11 @@ void main() {
       );
       expect(find.text('Devices: 2 of 5'), findsOneWidget);
       expect(find.byKey(const Key('no-autorenew')), findsOneWidget);
+      // Тарифы — под сводкой подписки.
+      await tester.scrollUntilVisible(find.byKey(const Key('plan-4')), 200);
       expect(find.text('12 months'), findsOneWidget);
+      await tester.ensureVisible(find.byKey(const Key('pay-3')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('pay-3')));
       await tester.pumpAndSettle();
       expect(h.panel.lastBody('POST /v1/me/handoff'), {

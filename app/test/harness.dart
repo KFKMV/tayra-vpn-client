@@ -259,8 +259,13 @@ class FakePlatform implements PlatformBridge {
   }
 
   @override
-  Future<void> shareTextFile(String name, String text) async =>
-      shared.add(text);
+  Future<String?> shareTextFile(String name, String text) async {
+    shared.add(text);
+    return savedPath;
+  }
+
+  /// Ответ [shareTextFile]: путь сохранённого файла (как на Windows) или null (окно «Поделиться», Android).
+  String? savedPath;
 
   @override
   Future<InstalledApps> installedApps() async {

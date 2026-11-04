@@ -4,7 +4,7 @@ package tunnel
 
 // Лаборатория живых тестов туннеля — общая для Linux (live_test.go: пространство имён, TUN по дескриптору, как на Android)
 // и Windows (live_windows_test.go: Wintun, который создаёт sing-box): серверы тех же модулей, что у клиента (Xray-core,
-// sing-box, amneziawg-go) на 127.0.0.1, цель HTTP «за нодой», резолвер туннеля, лента лаборатории.
+// sing-box, amneziawg-go) на labAddr (127.0.0.1; у теста системы Windows — адрес раннера), цель HTTP «за нодой», резолвер туннеля, лента лаборатории.
 
 import (
 	"bufio"
@@ -68,6 +68,11 @@ import (
 // directHostIP6 — AAAA сайтов теста: адрес, до которого мимо VPN не дойти (у сети под туннелем IPv6 нет).
 const directHostIP6 = "2001:db8::20"
 
+// labAddr — адрес серверов лаборатории: 127.0.0.1 (Linux и TestLiveWindows). Тест системы на Windows ставит адрес
+// физического интерфейса раннера (StartSystemLab): сокеты движков там привязываются к нему (winnet.NewProtector, как у
+// службы), и до 127.0.0.1 с такой привязкой не дойти.
+var labAddr = "127.0.0.1"
+
 const (
 	labHost    = "lab.test"
 	labTarget  = "198.18.0.10"
@@ -88,9 +93,14 @@ const (
 	directTLSPort  = 20096
 	directQUICPort = 20097
 	labDNS         = "198.18.0.53"
-	labName        = "probe.lab."
-	downBytes      = 10 << 20
-	upBytes        = 1 << 20
+	// labDoHIP и dohPort — DoH туннеля «как в ленте службы Windows» (winsvc.DefaultTunnelDNS, https://1.1.1.1/dns-query):
+	// серверы нод ведут TCP на порт 443 в DoH лаборатории на labAddr:dohPort (startDoH), сертификат лаборатории — и
+	// на этот IP (newKeys).
+	labDoHIP  = "1.1.1.1"
+	dohPort   = 20054
+	labName   = "probe.lab."
+	downBytes = 10 << 20
+	upBytes   = 1 << 20
 )
 
 // Порты серверов профилей (к ним пускает только метка protect).
@@ -158,7 +168,8 @@ func newKeys(t *testing.T) labKeys {
 		t.Fatal(err)
 	}
 	tpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: labHost},
-		DNSNames: []string{labHost, "www.example.com", "www.example.org", directHost, vpnHost, otherHost}, NotBefore: time.Now().Add(-time.Hour),
+		DNSNames:    []string{labHost, "www.example.com", "www.example.org", directHost, vpnHost, otherHost},
+		IPAddresses: []net.IP{net.ParseIP(labDoHIP)}, NotBefore: time.Now().Add(-time.Hour),
 		NotAfter: time.Now().Add(24 * time.Hour), IsCA: true, BasicConstraintsValid: true,
 		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
@@ -241,46 +252,48 @@ func startXrayServer(t *testing.T, k labKeys) {
 	cfg := map[string]any{
 		"log": map[string]any{"loglevel": cmpOr(os.Getenv("TAYRA_LIVE_XRAY_LOG"), "warning")},
 		"inbounds": []any{
-			map[string]any{"listen": "127.0.0.1", "port": labPorts["vless_reality"], "protocol": "vless",
+			map[string]any{"listen": labAddr, "port": labPorts["vless_reality"], "protocol": "vless",
 				"settings": map[string]any{"decryption": "none", "clients": []any{map[string]any{"id": k.uuid, "flow": "xtls-rprx-vision"}}},
 				"streamSettings": map[string]any{"network": "raw", "security": "reality", "realitySettings": map[string]any{
-					"target": fmt.Sprintf("127.0.0.1:%d", donorPort), "serverNames": []string{"www.example.com"},
+					"target": fmt.Sprintf("%s:%d", labAddr, donorPort), "serverNames": []string{"www.example.com"},
 					"privateKey": k.realityPriv, "shortIds": []string{"ab12"}}}},
-			map[string]any{"listen": "127.0.0.1", "port": labPorts["vless_xhttp"], "protocol": "vless",
+			map[string]any{"listen": labAddr, "port": labPorts["vless_xhttp"], "protocol": "vless",
 				"settings":       map[string]any{"decryption": "none", "clients": []any{map[string]any{"id": k.uuid}}},
 				"streamSettings": map[string]any{"network": "xhttp", "security": "tls", "tlsSettings": tlsS(), "xhttpSettings": map[string]any{"path": "/x", "mode": "auto"}}},
-			map[string]any{"listen": "127.0.0.1", "port": labPorts["trojan"], "protocol": "trojan",
+			map[string]any{"listen": labAddr, "port": labPorts["trojan"], "protocol": "trojan",
 				"settings":       map[string]any{"clients": []any{map[string]any{"password": k.uuid}}},
 				"streamSettings": map[string]any{"network": "ws", "security": "tls", "tlsSettings": tlsS(), "wsSettings": map[string]any{"path": "/t"}}},
 			// Trojan на остальных транспортах панели: raw, gRPC, HTTPUpgrade — клиент sing-box (TrojanTakeover), XHTTP —
 			// клиент Xray (в sing-box XHTTP нет).
-			map[string]any{"listen": "127.0.0.1", "port": labPorts["trojan_raw"], "protocol": "trojan",
+			map[string]any{"listen": labAddr, "port": labPorts["trojan_raw"], "protocol": "trojan",
 				"settings":       map[string]any{"clients": []any{map[string]any{"password": k.uuid}}},
 				"streamSettings": map[string]any{"network": "raw", "security": "tls", "tlsSettings": tlsS()}},
-			map[string]any{"listen": "127.0.0.1", "port": labPorts["trojan_grpc"], "protocol": "trojan",
+			map[string]any{"listen": labAddr, "port": labPorts["trojan_grpc"], "protocol": "trojan",
 				"settings":       map[string]any{"clients": []any{map[string]any{"password": k.uuid}}},
 				"streamSettings": map[string]any{"network": "grpc", "security": "tls", "tlsSettings": tlsS(), "grpcSettings": map[string]any{"serviceName": "tg"}}},
-			map[string]any{"listen": "127.0.0.1", "port": labPorts["trojan_httpupgrade"], "protocol": "trojan",
+			map[string]any{"listen": labAddr, "port": labPorts["trojan_httpupgrade"], "protocol": "trojan",
 				"settings":       map[string]any{"clients": []any{map[string]any{"password": k.uuid}}},
 				"streamSettings": map[string]any{"network": "httpupgrade", "security": "tls", "tlsSettings": tlsS(), "httpupgradeSettings": map[string]any{"path": "/hu"}}},
-			map[string]any{"listen": "127.0.0.1", "port": labPorts["trojan_xhttp"], "protocol": "trojan",
+			map[string]any{"listen": labAddr, "port": labPorts["trojan_xhttp"], "protocol": "trojan",
 				"settings":       map[string]any{"clients": []any{map[string]any{"password": k.uuid}}},
 				"streamSettings": map[string]any{"network": "xhttp", "security": "tls", "tlsSettings": tlsS(), "xhttpSettings": map[string]any{"path": "/tx", "mode": "auto"}}},
-			map[string]any{"listen": "127.0.0.1", "port": labPorts["hysteria2"], "protocol": "hysteria",
+			map[string]any{"listen": labAddr, "port": labPorts["hysteria2"], "protocol": "hysteria",
 				"settings": map[string]any{"version": 2, "clients": []any{map[string]any{"auth": k.uuid}}},
 				"streamSettings": map[string]any{"network": "hysteria", "security": "tls", "tlsSettings": tlsS("h3"),
 					"hysteriaSettings": map[string]any{"version": 2}}},
 			// Hysteria2 с Salamander — как вход от панели (VPN-system internal/nodeagent/managed_inbounds.go).
-			map[string]any{"listen": "127.0.0.1", "port": labPorts["hysteria2_salamander"], "protocol": "hysteria",
+			map[string]any{"listen": labAddr, "port": labPorts["hysteria2_salamander"], "protocol": "hysteria",
 				"settings": map[string]any{"version": 2, "clients": []any{map[string]any{"auth": k.uuid}}},
 				"streamSettings": map[string]any{"network": "hysteria", "security": "tls", "tlsSettings": tlsS("h3"),
 					"hysteriaSettings": map[string]any{"version": 2},
 					"finalmask": map[string]any{"udp": []any{map[string]any{"type": "salamander",
 						"settings": map[string]any{"password": labSalamander}}}}}},
 		},
-		"outbounds": []any{map[string]any{"protocol": "freedom", "settings": map[string]any{"redirect": fmt.Sprintf("127.0.0.1:%d", targetPort)}},
-			map[string]any{"tag": "dns-out", "protocol": "freedom", "settings": map[string]any{"redirect": fmt.Sprintf("127.0.0.1:%d", dnsPort)}}},
-		"routing": map[string]any{"rules": []any{map[string]any{"type": "field", "network": "udp", "port": "53", "outboundTag": "dns-out"}}},
+		"outbounds": []any{map[string]any{"protocol": "freedom", "settings": map[string]any{"redirect": fmt.Sprintf("%s:%d", labAddr, targetPort)}},
+			map[string]any{"tag": "dns-out", "protocol": "freedom", "settings": map[string]any{"redirect": fmt.Sprintf("%s:%d", labAddr, dnsPort)}},
+			map[string]any{"tag": "doh-out", "protocol": "freedom", "settings": map[string]any{"redirect": fmt.Sprintf("%s:%d", labAddr, dohPort)}}},
+		"routing": map[string]any{"rules": []any{map[string]any{"type": "field", "network": "udp", "port": "53", "outboundTag": "dns-out"},
+			map[string]any{"type": "field", "network": "tcp", "port": "443", "outboundTag": "doh-out"}}},
 	}
 	b, err := json.Marshal(cfg)
 	if err != nil {
@@ -317,24 +330,26 @@ func startSingBoxServer(t *testing.T, k labKeys) {
 	cfg := map[string]any{
 		"log": map[string]any{"level": cmpOr(os.Getenv("TAYRA_LIVE_SERVER_LOG"), "warn")},
 		"inbounds": []any{
-			map[string]any{"type": "shadowtls", "tag": "stls", "listen": "127.0.0.1", "listen_port": labPorts["ss_shadowtls"],
+			map[string]any{"type": "shadowtls", "tag": "stls", "listen": labAddr, "listen_port": labPorts["ss_shadowtls"],
 				"version": 3, "users": []any{map[string]any{"password": k.stlsPassword}}, "strict_mode": true,
-				"handshake": map[string]any{"server": "127.0.0.1", "server_port": donorPort}, "detour": "ss"},
+				"handshake": map[string]any{"server": labAddr, "server_port": donorPort}, "detour": "ss"},
 			map[string]any{"type": "shadowsocks", "tag": "ss", "method": "2022-blake3-aes-128-gcm", "password": k.ssServer,
 				"users": []any{map[string]any{"name": "u", "password": k.ssUser}}},
-			map[string]any{"type": "tuic", "tag": "tuic", "listen": "127.0.0.1", "listen_port": labPorts["tuic"],
+			map[string]any{"type": "tuic", "tag": "tuic", "listen": labAddr, "listen_port": labPorts["tuic"],
 				// Как вход sing-box ноды (VPN-system nodeagent, singBoxPanelConfig): имя пользователя — UUID устройства.
 				"users": []any{map[string]any{"name": k.uuid, "uuid": k.uuid, "password": k.uuid}}, "congestion_control": "bbr",
 				"tls": map[string]any{"enabled": true, "certificate": k.certPEM, "key": k.keyPEM, "alpn": []string{"h3"}}},
-			map[string]any{"type": "anytls", "tag": "anytls", "listen": "127.0.0.1", "listen_port": labPorts["anytls"],
+			map[string]any{"type": "anytls", "tag": "anytls", "listen": labAddr, "listen_port": labPorts["anytls"],
 				"users": []any{map[string]any{"name": k.uuid, "password": k.uuid}}, "tls": tlsIn},
 		},
 		"outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}},
 		"route": map[string]any{"rules": []any{
 			map[string]any{"inbound": []string{"ss", "tuic", "anytls"}, "port": 53, "action": "route",
-				"outbound": "direct", "override_address": "127.0.0.1", "override_port": dnsPort},
+				"outbound": "direct", "override_address": labAddr, "override_port": dnsPort},
+			map[string]any{"inbound": []string{"ss", "tuic", "anytls"}, "network": "tcp", "port": 443, "action": "route",
+				"outbound": "direct", "override_address": labAddr, "override_port": dohPort},
 			map[string]any{"inbound": []string{"ss", "tuic", "anytls"}, "action": "route",
-				"outbound": "direct", "override_address": "127.0.0.1", "override_port": targetPort}}},
+				"outbound": "direct", "override_address": labAddr, "override_port": targetPort}}},
 	}
 	b, err := json.Marshal(cfg)
 	if err != nil {
@@ -409,28 +424,71 @@ func serveDNS(pc net.PacketConn, n *atomic.Int64) {
 		if err != nil {
 			return
 		}
-		var q mdns.Msg
-		if q.Unpack(buf[:size]) != nil || len(q.Question) != 1 {
-			continue
-		}
-		if n != nil {
-			n.Add(1)
-		}
-		r := new(mdns.Msg)
-		r.SetReply(&q)
-		if a, ok := labNames[q.Question[0].Name]; ok && q.Question[0].Qtype == mdns.TypeA {
-			r.Answer = append(r.Answer, &mdns.A{Hdr: mdns.RR_Header{Name: q.Question[0].Name, Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 60},
-				A: net.ParseIP(a)})
-		}
-		if a, ok := labNames6[q.Question[0].Name]; ok && q.Question[0].Qtype == mdns.TypeAAAA {
-			r.Answer = append(r.Answer, &mdns.AAAA{Hdr: mdns.RR_Header{Name: q.Question[0].Name, Rrtype: mdns.TypeAAAA, Class: mdns.ClassINET, Ttl: 60},
-				AAAA: net.ParseIP(a)})
-		}
-		out, err := r.Pack()
-		if err == nil {
+		if out, ok := answerDNS(buf[:size], n); ok {
 			pc.WriteTo(out, from) //nolint:errcheck // клиент повторит запрос
 		}
 	}
+}
+
+// answerDNS — ответ резолвера «той стороны» на запрос b (labNames, labNames6), запрос считается в n; false — запрос не
+// разобран.
+func answerDNS(b []byte, n *atomic.Int64) ([]byte, bool) {
+	var q mdns.Msg
+	if q.Unpack(b) != nil || len(q.Question) != 1 {
+		return nil, false
+	}
+	if n != nil {
+		n.Add(1)
+	}
+	r := new(mdns.Msg)
+	r.SetReply(&q)
+	if a, ok := labNames[q.Question[0].Name]; ok && q.Question[0].Qtype == mdns.TypeA {
+		r.Answer = append(r.Answer, &mdns.A{Hdr: mdns.RR_Header{Name: q.Question[0].Name, Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 60},
+			A: net.ParseIP(a)})
+	}
+	if a, ok := labNames6[q.Question[0].Name]; ok && q.Question[0].Qtype == mdns.TypeAAAA {
+		r.Answer = append(r.Answer, &mdns.AAAA{Hdr: mdns.RR_Header{Name: q.Question[0].Name, Rrtype: mdns.TypeAAAA, Class: mdns.ClassINET, Ttl: 60},
+			AAAA: net.ParseIP(a)})
+	}
+	out, err := r.Pack()
+	return out, err == nil
+}
+
+// startDoH — DoH «той стороны» (RFC 8484, POST и GET /dns-query) на labAddr:dohPort с сертификатом лаборатории: к нему
+// серверы нод ведут TCP на порт 443 (DNS туннеля https://1.1.1.1/dns-query, как в ленте службы Windows). Запросы
+// считаются в dnsQueries, как у UDP-резолвера.
+func startDoH(t *testing.T, k labKeys) {
+	cert, err := tls.X509KeyPair([]byte(k.certPEM), []byte(k.keyPEM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := tls.Listen("tcp", fmt.Sprintf("%s:%d", labAddr, dohPort), &tls.Config{Certificates: []tls.Certificate{cert},
+		NextProtos: []string{"h2", "http/1.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/dns-query", func(w http.ResponseWriter, r *http.Request) {
+		var q []byte
+		var err error
+		if r.Method == http.MethodGet {
+			q, err = base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
+		} else {
+			q, err = io.ReadAll(io.LimitReader(r.Body, 64<<10))
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		out, ok := answerDNS(q, &dnsQueries)
+		if !ok {
+			http.Error(w, "bad dns message", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/dns-message")
+		w.Write(out) //nolint:errcheck // клиент повторит запрос
+	})
+	serve(t, l, mux)
 }
 
 var dnsQueries atomic.Int64
@@ -570,7 +628,7 @@ func startLabCore(t *testing.T, k labKeys) {
 	// sing-box системным CA не доверяет (только встроенный CertificateStore): его клиенту ShadowTLS наш сертификат
 	// донора добавляется отдельно, только в тесте.
 	t.Cleanup(singbox.TrustRootForTest(k.certPEM))
-	tl, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", targetPort))
+	tl, err := net.Listen("tcp", fmt.Sprintf("%s:%d", labAddr, targetPort))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -579,18 +637,19 @@ func startLabCore(t *testing.T, k labKeys) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dl, err := tls.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", donorPort), &tls.Config{Certificates: []tls.Certificate{cert},
+	dl, err := tls.Listen("tcp", fmt.Sprintf("%s:%d", labAddr, donorPort), &tls.Config{Certificates: []tls.Certificate{cert},
 		NextProtos: []string{"h2", "http/1.1"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	serve(t, dl, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "donor") }))
-	dpc, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", dnsPort))
+	dpc, err := net.ListenPacket("udp", fmt.Sprintf("%s:%d", labAddr, dnsPort))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { dpc.Close() })
 	go serveDNS(dpc, &dnsQueries)
+	startDoH(t, k)
 	startXrayServer(t, k)
 	startSingBoxServer(t, k)
 	startAWGServer(t, k)

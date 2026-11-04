@@ -390,7 +390,63 @@ class AccountController extends ChangeNotifier {
       () => api.subscription(deviceId: id?.deviceId),
     );
     if (device != null) await refreshDevice();
+    await _renameBotDevice(id);
     notifyListeners();
+  }
+
+  /// Устройство из упаковки входа через бота названо ботом (`AppBootstrapDeviceName` панели — «Android»: модели
+  /// компьютера бот не знает). На Windows ([PlatformFeatures.botDeviceModelName]) при первом обновлении с панелью оно
+  /// получает имя модели, как при обычном входе (`device.id` службы, имя по умолчанию «Производитель Модель»).
+  /// Пользователь уже переименовал его (имя на панели не то, что прислал бот) — имя остаётся. Отказ — строка журнала и
+  /// повтор при следующем обновлении; идентификатора нет — тоже повтор.
+  Future<void> _renameBotDevice(DeviceIdentity? id) async {
+    final d = device;
+    if (d == null || !d.modelNamePending) return;
+    final onPanel = deviceInfo;
+    if (onPanel == null) return;
+    if (onPanel.name != d.name) {
+      log.info(
+        'app device ${d.id} from the bot sign-in package was renamed by the user: the name is kept',
+      );
+      await _saveRecord(d.renamed(onPanel.name));
+      return;
+    }
+    if (id == null) {
+      log.warn(
+        'app device ${d.id} from the bot sign-in package keeps the name from the bot: no model of this computer yet '
+        '(retried at the next refresh)',
+      );
+      return;
+    }
+    try {
+      await guard(
+        'PATCH /v1/devices/${d.id}',
+        () => api.renameDevice(d.id, id.model),
+      );
+    } on ApiException catch (e) {
+      log.warn(
+        'app device ${d.id} from the bot sign-in package is not renamed to the model (${e.code}): retried at the next '
+        'refresh',
+      );
+      return;
+    }
+    deviceInfo = onPanel.copyWith(name: id.model);
+    await _saveRecord(d.renamed(id.model));
+    log.info(
+      'app device ${d.id} from the bot sign-in package renamed to the model of this ${platform.features.name} device '
+      '(the bot does not know it)',
+    );
+  }
+
+  /// Запись устройства в хранилище; не сохранилась — строка журнала (на панели всё уже сделано; при следующем запуске
+  /// замена имени повторится и увидит, что имя уже другое).
+  Future<void> _saveRecord(AppDeviceRecord r) async {
+    try {
+      await devices.write(r);
+      device = r;
+    } on Object catch (e) {
+      log.warn('the device record is not saved in the secure storage: $e');
+    }
   }
 
   /// Это устройство в списке устройств. Его там нет (удалено в кабинете) — запись удаляется, привязка заново.
@@ -614,6 +670,10 @@ class AccountController extends ChangeNotifier {
   }) async {
     api.endpoints.setReceived(apiEndpoints);
     api.subEndpoints?.setReceived(subEndpoints);
+    // Windows: имя от бота («Android») сменится на модель компьютера при первом обновлении с панелью (_renameBotDevice).
+    if (platform.features.botDeviceModelName) {
+      record = record.withModelNamePending();
+    }
     await devices.write(record);
     device = record;
     deviceInfo = null;

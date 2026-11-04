@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../log.dart';
@@ -25,6 +27,9 @@ class WindowsPlatform implements PlatformBridge {
 
   final AppLog _log;
   final PipeVpnBridge _service;
+
+  /// Канал службы TayraVpn — для оболочки Windows ([WindowsShell.watchBootConnect]).
+  PipeVpnBridge get service => _service;
 
   @override
   PlatformFeatures get features => PlatformFeatures.windows;
@@ -81,9 +86,25 @@ class WindowsPlatform implements PlatformBridge {
     }
   }
 
+  /// Журнал — файлом в «Загрузки» пользователя (FOLDERID_Downloads через path_provider): окно «Поделиться» Windows
+  /// файл из памяти не принимает («Не удалось показать все способы», проверка владельца 03.11.2026). Файл с тем же
+  /// именем перезаписывается — это тот же журнал той же версии. Отказ — `save_unavailable` со строкой в журнале.
   @override
-  Future<void> shareTextFile(String name, String text) =>
-      shareTextFileWith(_log, name, text);
+  Future<String?> shareTextFile(String name, String text) async {
+    try {
+      final dir = await getDownloadsDirectory();
+      if (dir == null) {
+        throw const FileSystemException('the Downloads folder is unknown');
+      }
+      final file = File('${dir.path}${Platform.pathSeparator}$name');
+      await file.writeAsString(text, flush: true);
+      _log.info('log file saved to the Downloads folder: $name');
+      return file.path;
+    } on Object catch (e) {
+      _log.error('log file is not saved to the Downloads folder', e);
+      throw PlatformCommandError('save_unavailable', '$e');
+    }
+  }
 
   @override
   Future<Map<String, String>> countryNames(

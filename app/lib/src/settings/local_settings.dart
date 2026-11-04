@@ -24,6 +24,7 @@ class LocalSettingSpec {
     required this.defaultValue,
     this.options = const [],
     this.excludes = const [],
+    this.windowsOnly = false,
   });
 
   final String key;
@@ -36,6 +37,10 @@ class LocalSettingSpec {
   /// Только у переключателей: несовместимые переключатели. Включение этого выключает их, и ответ [LocalSettingsStore.set]
   /// это сообщает (`switchedOff`). Несовместимое сочетание сохранить нельзя.
   final List<String> excludes;
+
+  /// Настройка только приложения Windows (трей, автозапуск интерфейса, уведомления Windows): на Android её нет в
+  /// хранилище ([localSettingSpecsFor]) — значение по умолчанию там не пишется и не читается.
+  final bool windowsOnly;
 
   bool valid(String v) => switch (kind) {
     SettingKind.choice => options.contains(v),
@@ -144,12 +149,104 @@ const localSettingSpecs = [
   // подключается: строка в журнале службы и уведомление. По умолчанию — нет (решение 29.10.2026: включает сам
   // пользователь). Совместима с паузой и блокировкой после перезагрузки (блокировка — раньше подключения). Передаётся
   // службе :vpn — приёмник загрузки читает её файл.
+  // На Windows это «Подключать VPN при включении компьютера» (решение 02.11.2026; docs/07, «Подключение при включении
+  // компьютера»): то же значение уходит службе TayraVpn методом boot.connect, и служба подключает VPN сама при первом
+  // своём запуске после включения Windows — без интерфейса. Не зависит от [windowsAutostartKey] (одна не меняет другую).
   LocalSettingSpec(
     key: connectOnBootKey,
     kind: SettingKind.toggle,
     defaultValue: 'false',
   ),
+  // Windows (W3; docs/07, «Трей, автозапуск и уведомления Windows»). Закрытие окна (крестик, Alt+F4) прячет его в трей,
+  // интерфейс остаётся (значок трея — состояние VPN, меню). По умолчанию — да; выключено — закрытие окна закрывает
+  // интерфейс. VPN не отключается ни в том, ни в другом случае: его держит служба TayraVpn.
+  LocalSettingSpec(
+    key: windowsCloseToTrayKey,
+    kind: SettingKind.toggle,
+    defaultValue: 'true',
+    windowsOnly: true,
+  ),
+  // Windows: пояснение «Tayra работает в трее…» уже показано (один раз — при первом закрытии окна в трей). Отметка
+  // приложения, а не выбор пользователя: на экране настроек её нет.
+  LocalSettingSpec(
+    key: windowsTrayNoticeShownKey,
+    kind: SettingKind.toggle,
+    defaultValue: 'false',
+    windowsOnly: true,
+  ),
+  // Windows: запускать интерфейс при входе в Windows — только значок в трее, без окна (запись HKCU\…\Run с
+  // `"<путь Tayra.exe>" --tray`, platform/windows/autostart.dart). По умолчанию — нет: включает пользователь. Это только
+  // интерфейс: VPN-служба и так работает как служба Windows; подключение VPN при включении компьютера — отдельная
+  // настройка [connectOnBootKey]. Выход из приложения («Выйти», конец сессии) настройку выключает и запись удаляет.
+  LocalSettingSpec(
+    key: windowsAutostartKey,
+    kind: SettingKind.toggle,
+    defaultValue: 'false',
+    windowsOnly: true,
+  ),
+  // Windows: уведомления (platform/windows/notifications.dart) — каждое отдельно. Текст — без параметров серверов (место
+  // — страна и город). Нажатие открывает окно.
+  // «VPN подключён» — подключение, начатое кнопкой, из трея или службой при включении компьютера. По умолчанию — да.
+  LocalSettingSpec(
+    key: notifyConnectedKey,
+    kind: SettingKind.toggle,
+    defaultValue: 'true',
+    windowsOnly: true,
+  ),
+  // «VPN отключился» — подключённый VPN перестал работать без «Отключить» (отказ с кодом). По умолчанию — да.
+  LocalSettingSpec(
+    key: notifyLostKey,
+    kind: SettingKind.toggle,
+    defaultValue: 'true',
+    windowsOnly: true,
+  ),
+  // «Интернет закрыт» — kill switch держит без туннеля, пока VPN не подключится снова или не нажать «Отключить». По
+  // умолчанию — да.
+  LocalSettingSpec(
+    key: notifyKillSwitchKey,
+    kind: SettingKind.toggle,
+    defaultValue: 'true',
+    windowsOnly: true,
+  ),
+  // «Переподключение» — после сна или смены сети служба переподключилась сама. По умолчанию — да (решение владельца
+  // 03.11.2026): это часть восстановления VPN, о нём пользователь узнаёт сразу.
+  LocalSettingSpec(
+    key: notifyReconnectedKey,
+    kind: SettingKind.toggle,
+    defaultValue: 'true',
+    windowsOnly: true,
+  ),
+  // Уведомления о новой версии своей настройки нет (решение владельца 03.11.2026): его показывают, когда новую версию
+  // нашла автопроверка обновлений, то есть по настройке update_auto_check. Ключ notify_update прежних сборок больше не
+  // читается (retiredLocalSettingKeys).
 ];
+
+/// Ключи настроек прежних версий: при открытии хранилища их записи удаляются со строкой в журнале, а не лежат молча.
+const retiredLocalSettingKeys = ['notify_update'];
+
+/// Настройки этой платформы: на Android — без [LocalSettingSpec.windowsOnly] (их там нет ни в хранилище, ни на экране).
+List<LocalSettingSpec> localSettingSpecsFor({required bool windows}) => [
+  for (final s in localSettingSpecs)
+    if (windows || !s.windowsOnly) s,
+];
+
+/// Ключ настройки «Сворачивать в трей при закрытии» (Windows).
+const windowsCloseToTrayKey = 'windows_close_to_tray';
+
+/// Ключ отметки «пояснение о трее показано» (Windows).
+const windowsTrayNoticeShownKey = 'windows_tray_notice_shown';
+
+/// Ключ настройки «Запускать Tayra при входе в Windows».
+const windowsAutostartKey = 'windows_autostart';
+
+/// Ключи уведомлений Windows.
+const notifyConnectedKey = 'notify_vpn_connected';
+const notifyLostKey = 'notify_vpn_lost';
+const notifyKillSwitchKey = 'notify_kill_switch';
+const notifyReconnectedKey = 'notify_vpn_reconnected';
+
+/// Ключ настройки «Проверять обновления автоматически»: она же включает уведомление Windows о новой версии.
+const updateAutoCheckKey = 'update_auto_check';
 
 /// Ключ настройки «Подключаться при включении телефона».
 const connectOnBootKey = 'vpn_connect_on_boot';
@@ -190,6 +287,9 @@ StreamSubscription<SettingsChange> syncLogRetention(
 abstract interface class SettingsBackend {
   Future<Map<String, String>> readAll(Set<String> keys);
   Future<void> write(String key, String value);
+
+  /// Удаляет запись (ключ настройки прежней версии, [retiredLocalSettingKeys]).
+  Future<void> remove(String key);
 }
 
 /// Итог изменения: что изменено и что выключено из-за взаимоисключения.
@@ -255,6 +355,14 @@ class LocalSettingsStore {
         }
       }
       byKey[s.key] = s;
+    }
+    // Записи настроек прежних версий удаляются — каждая строкой в журнале (настройку убрали, её запись не лежит молча).
+    final retired = await backend.readAll(retiredLocalSettingKeys.toSet());
+    for (final e in retired.entries) {
+      await backend.remove(e.key);
+      log.info(
+        'local setting ${e.key}=${e.value} of an older version removed: the setting no longer exists',
+      );
     }
     final stored = await backend.readAll(byKey.keys.toSet());
     final values = <String, String>{};
@@ -347,4 +455,7 @@ class MemorySettingsBackend implements SettingsBackend {
 
   @override
   Future<void> write(String key, String value) async => data[key] = value;
+
+  @override
+  Future<void> remove(String key) async => data.remove(key);
 }

@@ -4,6 +4,10 @@
 // обрыв или простой — следующий, с докачкой), сверка размера, SHA-256 и сертификата, установка через PackageInstaller. Любой отказ — код
 // (docs/05-errors.md, «Обновления») на экране и причина в журнале; VPN этим не затрагивается: обновление не трогает
 // службу :vpn, пока Android не начнёт ставить новый APK.
+//
+// Windows (W4, [service]): проверку, загрузку, сверку и тихий запуск установщика делает служба TayraVpn
+// (service_updates.dart; docs/08, «Обновление»), контроллер передаёт ей канал и показывает её состояние теми же фазами
+// и экранами; загрузки и установки в интерфейсе нет (он работает без прав администратора).
 
 import 'dart:async';
 import 'dart:convert';
@@ -19,6 +23,7 @@ import '../settings/local_settings.dart';
 import 'apk_check.dart';
 import 'bot_apk.dart';
 import 'release_list.dart';
+import 'service_updates.dart';
 import 'update_config.dart';
 import 'update_platform.dart';
 
@@ -98,10 +103,14 @@ class UpdateController extends ChangeNotifier {
     required this.vpnOn,
     PanelAddresses? panelAddresses,
     this.direct,
+    this.service,
+    this.servicePoll = const Duration(milliseconds: 500),
     DateTime Function()? now,
   }) : _panel = panelAddresses,
        _now = now ?? DateTime.now,
-       _phase = config.enabled ? UpdatePhase.idle : UpdatePhase.off;
+       _phase = config.enabled || service != null
+           ? UpdatePhase.idle
+           : UpdatePhase.off;
 
   /// Сутки между автоматическими проверками.
   static const checkInterval = Duration(hours: 24);
@@ -125,6 +134,16 @@ class UpdateController extends ChangeNotifier {
   final VpnOn vpnOn;
 
   final http.Client _client;
+
+  /// Windows: обновление делает служба (`update.*`); null — Android (контроллер сам скачивает и ставит APK).
+  final ServiceUpdates? service;
+
+  /// Как часто спрашивать состояние службы, пока она проверяет или скачивает.
+  final Duration servicePoll;
+
+  /// Обновления включены: ключи списка в сборке (Android) или их проверяет служба (Windows; выключены ли они в её
+  /// сборке, служба отвечает фазой `off`).
+  bool get enabled => config.enabled || service != null;
 
   /// Запасной путь мимо VPN для списка версий (docs/07, «API мимо VPN»): ни один источник не ответил из-за сети, а VPN
   /// поднят — те же источники через сеть под туннелем. Загрузка APK этим путём не идёт (только через туннель).
@@ -259,10 +278,18 @@ class UpdateController extends ChangeNotifier {
   /// Запуск: старые загрузки удаляются, итоги установки и смена канала слушаются, проверка — сразу (если включена
   /// `update_auto_check`) и затем раз в сутки.
   Future<void> start() async {
-    if (!config.enabled) return;
+    if (!enabled) return;
     _checkedAt = await store.checkedAt();
-    await _clearDownloads();
-    _installSub = platform.installResults.listen(_onInstall);
+    if (service == null) {
+      await _clearDownloads();
+      _installSub = platform.installResults.listen(_onInstall);
+    } else {
+      log.info(
+        'update: the windows service checks, downloads, verifies and starts the installer (update.*); '
+        'the app passes the channel and shows the state',
+      );
+      await _serviceSync();
+    }
     _settingsSub = settings.changes.listen((c) {
       if (c.key == 'update_channel' && !_busy) {
         log.info('update: channel is now ${c.value}: checking again');
@@ -301,13 +328,23 @@ class UpdateController extends ChangeNotifier {
   /// Проверить обновления: список с основного адреса, не вышло — с резервного хранилища (строка в журнале). Занято
   /// (идёт проверка, загрузка или установка) — ничего, строка в журнале.
   Future<void> check() async {
-    if (!config.enabled) {
+    if (!enabled) {
       log.warn('update: check skipped: updates are off in this build');
       return;
     }
     if (_busy) {
       log.info('update: check skipped: ${_phase.name} is in progress');
       return;
+    }
+    if (service != null) {
+      // Служба сказала «выключено» (нет ключей списка в её сборке): проверять нечем, это уже в журнале и на экране.
+      if (_phase == UpdatePhase.off) {
+        log.info(
+          'update: check skipped: updates are off in the windows service build',
+        );
+        return;
+      }
+      return _serviceCheck();
     }
     // Не вышло — прежнее состояние (в том числе уже скачанный и сверенный APK).
     final back = _phase;
@@ -506,6 +543,153 @@ class UpdateController extends ChangeNotifier {
     return r.bodyBytes;
   }
 
+  // ---------- Обновление службой (Windows) ----------
+
+  /// Фаза службы → фаза экрана (те же имена).
+  static const _servicePhases = {
+    'off': UpdatePhase.off,
+    'idle': UpdatePhase.idle,
+    'checking': UpdatePhase.checking,
+    'up_to_date': UpdatePhase.upToDate,
+    'available': UpdatePhase.available,
+    'downloading': UpdatePhase.downloading,
+    'verifying': UpdatePhase.verifying,
+    'installing': UpdatePhase.installing,
+  };
+
+  /// Состояние службы при запуске интерфейса: выпуск мог быть найден, загрузка — идти (интерфейс перезапускали).
+  Future<void> _serviceSync() async {
+    try {
+      final st = await service!.updateState();
+      _applyService(st);
+      if (st.phase == 'off') {
+        log.warn(
+          'update: off in the windows service build (no release list keys or not a CI build)',
+        );
+      }
+      if (const {'checking', 'downloading', 'verifying'}.contains(st.phase)) {
+        unawaited(_servicePoll(UpdatePhase.available));
+      }
+    } on UpdateError catch (e) {
+      log.warn(
+        'update: the service update state is not readable (${e.code}): ${e.message}',
+      );
+    }
+  }
+
+  /// Подпись предложенного выпуска Windows (`signed` или `unsigned`); null — не Windows или выпуска нет.
+  String? get authenticode => _authenticode;
+  String? _authenticode;
+
+  void _applyService(ServiceUpdateState st) {
+    final r = st.release;
+    _authenticode = r?.authenticode;
+    if (r == null) {
+      _release = null;
+      _file = null;
+    } else {
+      _release = ReleaseEntry(
+        version: r.version,
+        versionCode: r.versionCode,
+        published: r.published,
+        // Адреса служба не отдаёт: установщик скачивает она сама; файл — только размер и SHA-256 для экрана.
+        main: ReleaseFile(
+          url: Uri.parse('$releaseDownloadOrigin/windows/'),
+          sizeBytes: r.sizeBytes,
+          sha256: r.sha256,
+        ),
+        signingCertSha256: '',
+        abis: null,
+        notes: r.notes,
+      );
+      _file = ChosenFile(_release!.main, null);
+    }
+    _received = st.received;
+    _fromReserve = st.fromMirror;
+    final checked = st.checkedAt;
+    if (checked != null && checked != _checkedAt) {
+      _checkedAt = checked;
+      unawaited(store.setCheckedAt(checked));
+    }
+    _phase = _servicePhases[st.phase]!;
+    notifyListeners();
+  }
+
+  /// Спрашивать состояние службы, пока она занята; отказ службы — код на экране, фаза — та, что вернула служба.
+  /// Служба пропала во время установки — так и должно быть: установщик её остановил (строка журнала).
+  Future<void> _servicePoll(UpdatePhase back) async {
+    const busy = {'checking', 'downloading', 'verifying'};
+    while (true) {
+      await Future<void>.delayed(servicePoll);
+      final ServiceUpdateState st;
+      try {
+        st = await service!.updateState();
+      } on UpdateError catch (e) {
+        if (_phase == UpdatePhase.installing) {
+          log.info(
+            'update: the service is not reachable while the installer runs (${e.code}): expected, it restarts after the install',
+          );
+          return;
+        }
+        _fail(e, back);
+        return;
+      }
+      _applyService(st);
+      if (busy.contains(st.phase)) continue;
+      final e = st.error;
+      if (e != null) {
+        _error = e;
+        log.warn(
+          'update: ${e.code}: ${e.message} (the service, the vpn is not affected)',
+        );
+        notifyListeners();
+      }
+      return;
+    }
+  }
+
+  Future<void> _serviceCheck() async {
+    final back = _phase;
+    _error = null;
+    _deliveryFailed = false;
+    final channel = settings.value('update_channel');
+    _set(UpdatePhase.checking);
+    try {
+      _applyService(await service!.updateCheck(channel));
+    } on UpdateError catch (e) {
+      _fail(e, back == UpdatePhase.checking ? UpdatePhase.idle : back);
+      return;
+    }
+    await _servicePoll(back);
+    final r = _release;
+    log.info(
+      r == null
+          ? 'update: the service checked $channel: ${_phase.name}'
+          : 'update: the service offers ${r.version} (${r.versionCode}) in $channel, ${r.main.sizeBytes} bytes',
+    );
+  }
+
+  /// «Установить» на Windows: служба скачивает, сверяет и запускает установщик того выпуска, что показала проверка.
+  Future<void> _serviceInstall(ReleaseEntry r) async {
+    _error = null;
+    _received = 0;
+    final channel = settings.value('update_channel');
+    _set(UpdatePhase.downloading);
+    try {
+      _applyService(await service!.updateInstall(channel, r.versionCode));
+    } on UpdateError catch (e) {
+      _fail(e, UpdatePhase.available);
+      return;
+    }
+    await _servicePoll(UpdatePhase.available);
+    if (_phase == UpdatePhase.installing) {
+      log.info(
+        'update: the installer of ${r.version} (${r.versionCode}) is started by the service: Tayra closes '
+        'during the install, the vpn comes back by itself',
+      );
+    }
+  }
+
   // ---------- Загрузка ----------
 
   /// Скачать APK выбранного выпуска в кэш (`cacheDir/updates`): с адреса из списка, не вышло — тот же путь на
@@ -519,6 +703,7 @@ class UpdateController extends ChangeNotifier {
       log.warn('update: download skipped (${_phase.name})');
       return;
     }
+    if (service != null) return _serviceInstall(r);
     _error = null;
     _needsPermission = false;
     _cancelled = false;
@@ -760,6 +945,17 @@ class UpdateController extends ChangeNotifier {
   /// Отменить загрузку: файл удаляется, выпуск остаётся предложенным.
   void cancel() {
     if (_phase != UpdatePhase.downloading) return;
+    final svc = service;
+    if (svc != null) {
+      unawaited(
+        svc.updateCancel().then(
+          (_) => log.info('update: download cancelled by the user'),
+          onError: (Object e) =>
+              log.warn('update: the service did not cancel the download: $e'),
+        ),
+      );
+      return;
+    }
     _cancelled = true;
     final a = _abort;
     if (a != null && !a.isCompleted) a.complete();

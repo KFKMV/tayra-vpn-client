@@ -302,7 +302,11 @@ func liveProfiles(t *testing.T) {
 		protects := p.protects.Load()
 		if i == 0 {
 			opts.Endpoint = key
-			tn, err = Start(context.Background(), fd, feed, opts, p)
+			// Контекст запуска отменяется сразу после него — как у службы Windows (контекст операции подключения
+			// service.Machine): туннель живёт до Close, а не до конца контекста запуска (singbox.Start).
+			sctx, scancel := context.WithCancel(context.Background())
+			tn, err = Start(sctx, fd, feed, opts, p)
+			scancel()
 			if err != nil {
 				t.Fatalf("start %s: %v", key, err)
 			}

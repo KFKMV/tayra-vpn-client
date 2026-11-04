@@ -7,27 +7,27 @@
     <string name="channel_switch">Connection changes</string>
     <string name="channel_block_quiet">App blocking (quiet)</string>
     <string name="status_connecting">Connecting…</string>
-    <string name="status_connecting_feed">Connecting: getting the connection settings…</string>
-    <string name="status_connecting_network">Connecting: waiting for the network…</string>
-    <string name="status_connecting_servers">Connecting: looking up the servers…</string>
+    <string name="status_connecting_feed">Getting the connection configuration…</string>
+    <string name="status_connecting_network">Waiting for a network connection…</string>
+    <string name="status_connecting_servers">Resolving server addresses…</string>
     <string name="status_probing">Checking connection options…</string>
     <string name="status_connected">Connected · %1$s</string>
-    <string name="status_checking">Connected · %1$s · checking…</string>
-    <string name="status_selecting">Looking for a working option…</string>
+    <string name="status_checking">VPN connected · %1$s · checking internet…</string>
+    <string name="status_selecting">Finding an available connection…</string>
     <string name="status_reconnecting">Reconnecting…</string>
     <string name="status_disconnecting">Disconnecting…</string>
     <string name="status_failed">Not connected</string>
-    <string name="switch_title">Connection switched</string>
-    <string name="switch_text">%1$s is not responding — switched to %2$s</string>
-    <string name="switch_back_text">%1$s works again — switched back</string>
+    <string name="switch_title">Connection changed</string>
+    <string name="switch_text">%1$s is unavailable. Using %2$s.</string>
+    <string name="switch_back_text">%1$s is available again. The preferred connection has been restored.</string>
     <string name="switch_choice_text">Now %1$s</string>
-    <string name="switch_revert">Revert</string>
-    <string name="revert_failed_text">%1$s is still not responding — staying on %2$s</string>
+    <string name="switch_revert">Switch back</string>
+    <string name="revert_failed_text">%1$s is still unavailable. Keeping %2$s.</string>
     <string name="failed_title">VPN is not connected</string>
-    <string name="failed_protocol">%1$s is not responding. Open the app and choose Auto or another protocol.</string>
-    <string name="failed_place">No protocol responds in %1$s. Open the app and choose Auto to use other locations.</string>
-    <string name="failed_none">No connection option responds. Try again later or contact support.</string>
-    <string name="failed_other">The VPN stopped (%1$s). Open the app to see what to do.</string>
+    <string name="failed_protocol">Could not connect using %1$s. Open Tayra and choose Auto or another protocol.</string>
+    <string name="failed_place">No protocol could connect in %1$s. Open Tayra and choose another location or automatic selection.</string>
+    <string name="failed_none">Could not find an available connection. Try again later or contact support.</string>
+    <string name="failed_other">VPN stopped: %1$s. Open Tayra to see the details.</string>
     <!-- Кнопки постоянного уведомления (VpnNotifications.status). -->
     <string name="action_disconnect">Disconnect</string>
     <string name="action_cancel">Cancel</string>
@@ -36,10 +36,10 @@
     <string name="channel_app_update">App updates</string>
     <string name="app_updated_title">Tayra VPN updated to %1$s</string>
     <string name="app_updated_open">Tap to open the app.</string>
-    <string name="app_updated_reconnecting">The VPN is reconnecting. Tap to open the app.</string>
-    <string name="app_updated_permission">The VPN is not connected: Android asks for the VPN permission again. Open the app and tap Connect.</string>
+    <string name="app_updated_reconnecting">Update installed. Reconnecting VPN.</string>
+    <string name="app_updated_permission">Android VPN permission is required again. Open Tayra and select Connect.</string>
     <string name="app_updated_connected">The VPN is connected again.</string>
-    <string name="app_updated_failed">The VPN did not connect again (%1$s). Open the app to connect it.</string>
+    <string name="app_updated_failed">VPN did not reconnect after updating: %1$s. Open Tayra and try connecting again.</string>
     <string name="action_open">Open</string>
     <!-- Плитка быстрых настроек (vpn/VpnTileService.kt): одно нажатие подключает или отключает VPN. -->
     <string name="tile_label">Tayra VPN</string>
@@ -48,32 +48,32 @@
     <string name="tile_disconnecting">Disconnecting…</string>
     <string name="tile_off">Not connected</string>
     <string name="tile_failed">Not connected: open the app</string>
-    <string name="settings_failed_title">Settings were not applied</string>
-    <string name="settings_failed_text">The VPN could not apply the new device settings and turned off (%1$s). Tap Connect to start it with them.</string>
+    <string name="settings_failed_title">Could not apply settings</string>
+    <string name="settings_failed_text">Settings were saved, but VPN could not apply them and disconnected: %1$s. Select Connect to retry.</string>
     <string name="block_session">Tayra: app blocking</string>
-    <string name="status_blocking_all">Kill switch: apps get no internet without VPN</string>
+    <string name="status_blocking_all">VPN is disconnected: internet access for protected apps is blocked</string>
     <plurals name="status_blocking_apps">
         <item quantity="one">Tayra blocks %d app</item>
         <item quantity="other">Tayra blocks %d apps</item>
     </plurals>
-    <string name="block_problem_title">App blocking is not working</string>
-    <string name="block_problem_permission">Tayra has no VPN permission or another VPN is chosen: the apps in “No internet” reach the internet. Open Tayra to fix it.</string>
-    <string name="block_problem_revoked">Another VPN is on or Tayra was turned off in the VPN settings: app blocking stopped. Open Tayra to turn it back on.</string>
-    <string name="block_problem_other">Android did not let Tayra start the blocking VPN (%1$s): the apps are not blocked. Open Tayra.</string>
+    <string name="block_problem_title">Could not enable app blocking</string>
+    <string name="block_problem_permission">Tayra has no VPN permission, or another VPN is selected. App internet blocking is not active. Open Tayra to restore protection.</string>
+    <string name="block_problem_revoked">Android disconnected Tayra, or another VPN is active. App blocking is no longer active. Open Tayra to restore it.</string>
+    <string name="block_problem_other">Android did not allow app blocking: %1$s. App internet access is not restricted. Open Tayra.</string>
     <!-- Постоянная VPN Android: пауза после «Отключить» (vpn/AlwaysOnHold.kt, docs/07). -->
     <string name="hold_session_pause">Tayra VPN: paused</string>
     <string name="status_paused_direct">Paused: traffic goes directly, without the VPN</string>
     <string name="status_paused_blocked">Paused: connections are blocked (“Block connections without VPN” is on in Android)</string>
     <string name="failed_permission">Tayra needs the VPN permission. Open the app and tap “Connect”: Android will ask for it.</string>
     <!-- VPN передан другому приложению (onRevoke; vpn/AutoStart.kt, docs/07, «Передача VPN другому приложению»). -->
-    <string name="handed_over_title">VPN handed over to another app</string>
-    <string name="handed_over_text">Android gave the VPN to another app or Tayra was turned off in the VPN settings. Tayra does not reconnect by itself. Tap “Connect” to take the VPN back.</string>
-    <string name="handed_over_text_blocking">Android gave the VPN to another app or Tayra was turned off in the VPN settings. Tayra does not reconnect by itself. While another VPN is on, Tayra app blocking (including “Block internet without VPN”) does not work. Tap “Connect” to take the VPN back.</string>
+    <string name="handed_over_title">Android disconnected Tayra VPN</string>
+    <string name="handed_over_text">Another VPN is active, or Tayra was disabled in Android settings. Tayra will not reconnect automatically. Select Connect to use it again.</string>
+    <string name="handed_over_text_blocking">Another VPN is active, or Tayra was disabled in Android settings. Tayra’s app blocking is currently inactive. Select Connect to restore VPN and protection.</string>
     <!-- Подключение при включении телефона не состоялось (BootReceiver; vpn/AutoStart.kt, docs/07). -->
-    <string name="boot_title">Tayra did not connect when the phone started</string>
-    <string name="boot_other_vpn">Another VPN app is on, and Tayra did not turn it off. Open Tayra and tap “Connect” if you need the Tayra VPN.</string>
+    <string name="boot_title">Could not connect VPN automatically</string>
+    <string name="boot_other_vpn">Another VPN is already active. Tayra will not replace it automatically. Open Tayra and select Connect to use it.</string>
     <string name="boot_no_permission">Tayra has no VPN permission, or another app is set as the always-on VPN. Open the app and tap “Connect”.</string>
     <string name="boot_signed_out">You are not signed in to Tayra on this phone. Open the app and sign in.</string>
-    <string name="boot_no_feed">There are no saved connection settings yet. Open the app: Tayra gets them from the panel.</string>
-    <string name="boot_start_failed">Android did not let Tayra start the VPN service (%1$s). Open the app and tap “Connect”.</string>
+    <string name="boot_no_feed">No connection configuration is saved on this device yet. Open Tayra to retrieve it.</string>
+    <string name="boot_start_failed">Android did not allow the VPN service to start: %1$s. Open Tayra and select Connect.</string>
 </resources>

@@ -76,6 +76,17 @@ class _TestAssets extends CachingAssetBundle {
 }
 
 void main() {
+  test('source code: v<version> for Android, win-v<version> for Windows', () {
+    expect(
+      sourceCodeUrl('0.9.3').toString(),
+      'https://github.com/KFKMV/tayra-vpn-client/tree/v0.9.3',
+    );
+    expect(
+      sourceCodeUrl('0.9.3', windows: true).toString(),
+      'https://github.com/KFKMV/tayra-vpn-client/tree/win-v0.9.3',
+    );
+  });
+
   test(
     'source code address: the tag of this version in the public repository',
     () {

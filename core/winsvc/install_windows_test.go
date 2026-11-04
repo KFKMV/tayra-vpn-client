@@ -10,12 +10,13 @@ import (
 	"testing"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
 // TestInstallRefusesOutsideProgramFiles — служба не ставится из папки, куда может писать пользователь.
 func TestInstallRefusesOutsideProgramFiles(t *testing.T) {
-	err := Install(filepath.Join(t.TempDir(), "tayra-service.exe"))
+	_, err := Install(filepath.Join(t.TempDir(), "tayra-service.exe"))
 	if err == nil || !strings.Contains(err.Error(), "is not inside") {
 		t.Fatalf("install from a temp dir: %v", err)
 	}
@@ -34,12 +35,31 @@ func TestInstallConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	exe := filepath.Join(pf, "Tayra CI Test", "tayra-service.exe")
-	if err := Install(exe); err != nil {
-		t.Fatal(err)
+	if created, err := Install(exe); err != nil || !created {
+		t.Fatalf("install: created %t, %v", created, err)
+	}
+	// Установка поверх (обновление): служба не пересоздаётся, настройки — те же (проверка ниже), источник событий есть.
+	if created, err := Install(exe); err != nil || created {
+		t.Fatalf("install over: created %t, %v", created, err)
+	}
+	if k, err := registry.OpenKey(registry.LOCAL_MACHINE, eventSourceKey, registry.QUERY_VALUE); err != nil {
+		t.Errorf("event log source: %v", err)
+	} else {
+		if v, _, err := k.GetStringValue("EventMessageFile"); err != nil || v != eventMessageFile {
+			t.Errorf("EventMessageFile %q %v", v, err)
+		}
+		k.Close() // конец проверки
 	}
 	t.Cleanup(func() {
 		if err := Uninstall(); err != nil {
 			t.Errorf("uninstall: %v", err)
+		}
+		if _, err := registry.OpenKey(registry.LOCAL_MACHINE, eventSourceKey, registry.QUERY_VALUE); err == nil {
+			t.Error("uninstall left the event log source")
+		}
+		// Повтор удаления (службы уже нет) — не ошибка: kill switch и источник снимаются снова.
+		if err := Uninstall(); err != nil {
+			t.Errorf("uninstall again: %v", err)
 		}
 	})
 	m, err := mgr.Connect()

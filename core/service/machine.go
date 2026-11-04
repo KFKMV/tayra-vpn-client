@@ -67,7 +67,7 @@ type Status struct {
 	// ConnectedSinceMillis — начало подключения, мс эпохи (переподключение его не сбрасывает); 0 — не подключено.
 	ConnectedSinceMillis int64 `json:"connected_since_ms,omitempty"`
 	// KillSwitch — off, on, holding; KillSwitchReason — почему держит: connection_lost, service_restarted,
-	// remove_failed.
+	// remove_failed, boot_connect.
 	KillSwitch       string `json:"kill_switch"`
 	KillSwitchReason string `json:"kill_switch_reason,omitempty"`
 	// FeedSource — у службы есть адрес ленты устройства (device.set).
@@ -86,10 +86,21 @@ const (
 	HoldConnectionLost   = "connection_lost"
 	HoldServiceRestarted = "service_restarted"
 	HoldRemoveFailed     = "remove_failed"
+	// HoldBootConnect — «Подключать VPN при включении компьютера» (решение владельца 03.11.2026): интернет закрыт с
+	// запуска службы после включения Windows, пока VPN не подключится; не подключился — служба пробует снова
+	// (BootRetryFirst … BootRetryMax), блокировку снимает только «Отключить» или подключение.
+	HoldBootConnect = "boot_connect"
 )
+
+// HoldReasons — значения Status.KillSwitchReason (сверка со схемой канала, contract/ipc).
+var HoldReasons = []string{HoldConnectionLost, HoldServiceRestarted, HoldRemoveFailed, HoldBootConnect}
 
 // Runner — туннель платформы вместе с kill switch.
 type Runner interface {
+	// Hold — kill switch без туннеля по настройкам ленты (локальная сеть, tun_exclude; сокеты службы — только DNS имён
+	// нод): интернет закрыт до подключения. Подключение при включении компьютера ставит его раньше всего остального
+	// (Machine.HoldAtBoot). Ошибка — kill_switch_failed: фильтры не поставлены.
+	Hold(feed []byte) error
 	// Start — kill switch (сначала: без туннеля всё закрыто) и туннель по ленте с входом key; затем kill switch пускает
 	// TUN и адреса входов нод. Ошибка — с кодом (ядро, kill_switch_failed); kill switch тогда остаётся, снимает его Stop.
 	Start(ctx context.Context, feed []byte, key string) error
@@ -119,18 +130,31 @@ type Config struct {
 	NetworkSettle time.Duration
 	// NetworkWait — сколько ждать сеть при переподключении (как network_wait_s Android, 30 с).
 	NetworkWait time.Duration
+	// BootNetworkWait — сколько ждать сеть мимо туннеля при подключении после включения компьютера
+	// (vpn_connect_on_boot, ConnectAtBoot в Restore): служба TayraVpn стартует с Windows раньше, чем Wi-Fi или кабель
+	// получают адрес. 60 с — вдвое дольше NetworkWait: загрузка Windows с входом в Wi-Fi дольше, чем смена сети.
+	BootNetworkWait time.Duration
+	// BootRetryFirst, BootRetryMax — повтор подключения при включении компьютера, пока интернет закрыт (HoldBootConnect):
+	// первая пауза после отказа — BootRetryFirst, затем вдвое дольше каждый раз, но не дольше BootRetryMax. 15 с —
+	// Wi-Fi после входа в Windows обычно поднимается за это время; 5 мин — повторы не тратят батарею ноутбука, а смена
+	// сети или пробуждение пробуют сразу (Machine.NetworkChanged, Machine.Resumed).
+	BootRetryFirst time.Duration
+	BootRetryMax   time.Duration
 }
 
 // Defaults — значения по умолчанию (docs/07-configuration.md, «Служба Windows»).
 func Defaults() Config {
 	return Config{ConnectFeedWait: 3 * time.Second, ProbeURL: "http://www.gstatic.com/generate_204",
-		ProbeTimeout: 10 * time.Second, NetworkSettle: 2 * time.Second, NetworkWait: 30 * time.Second}
+		ProbeTimeout: 10 * time.Second, NetworkSettle: 2 * time.Second, NetworkWait: 30 * time.Second,
+		BootNetworkWait: 60 * time.Second, BootRetryFirst: 15 * time.Second, BootRetryMax: 5 * time.Minute}
 }
 
 // LogLines — параметры для журнала при запуске.
 func (c Config) LogLines() []string {
-	return []string{fmt.Sprintf("vpn defaults: connect_feed_wait=%s feed_timeout=%s probe_url=%s probe_timeout=%s network_settle=%s network_wait=%s (default)",
-		c.ConnectFeedWait, FeedTimeout, c.ProbeURL, c.ProbeTimeout, c.NetworkSettle, c.NetworkWait)}
+	return []string{fmt.Sprintf("vpn defaults: connect_feed_wait=%s feed_timeout=%s probe_url=%s probe_timeout=%s network_settle=%s "+
+		"network_wait=%s boot_network_wait=%s boot_retry=%s..%s (default)",
+		c.ConnectFeedWait, FeedTimeout, c.ProbeURL, c.ProbeTimeout, c.NetworkSettle, c.NetworkWait, c.BootNetworkWait,
+		c.BootRetryFirst, c.BootRetryMax)}
 }
 
 // FeedFetcher — запрос ленты (Fetcher; в тестах — заглушка).
@@ -159,6 +183,12 @@ type Machine struct {
 	holdReason string
 	// lastFeedErr — код отказа последнего запроса ленты ("" — панель ответила); под mu. Его видит интерфейс в feed.state.
 	lastFeedErr string
+	// bootHeld — kill switch подключения при включении компьютера уже поставлен (HoldAtBoot до Run или connectAtBoot):
+	// Restore не принимает его за фильтры прошлого запуска. Только в горутине автомата (и в HoldAtBoot до Run).
+	bootHeld bool
+	// bootRetry, bootAttempt — повтор подключения при включении компьютера (HoldBootConnect); под mu.
+	bootRetry   *time.Timer
+	bootAttempt int
 
 	// fetchMu — запросы ленты по одному: подключение и feed.refresh не спрашивают панель одновременно.
 	fetchMu sync.Mutex
@@ -262,6 +292,7 @@ func (m *Machine) post(op func(context.Context)) error {
 
 // Close — остановить горутину (туннель и kill switch не трогаются: при остановке службы их решает Shutdown).
 func (m *Machine) Close() {
+	m.stopBootRetry(true)
 	m.cancelOp()
 	close(m.stop)
 	<-m.done
@@ -354,18 +385,70 @@ func (m *Machine) DisconnectWhileHolding() (bool, error) {
 	return true, m.post(func(context.Context) { m.disconnect() })
 }
 
-// NetworkChanged — сеть мимо туннеля сменилась или Windows проснулась (why — для журнала): подключено — переподключение.
+// NetworkChanged — сеть мимо туннеля сменилась (why — для журнала): подключено — переподключение; интернет закрыт
+// после отказа подключения при включении компьютера — попытка сразу, не дожидаясь паузы повтора.
 func (m *Machine) NetworkChanged(why string) error {
 	return m.post(func(ctx context.Context) { m.reconnect(ctx, why) })
 }
 
-// Restore — сверка при запуске службы (docs/08, «Kill switch: после перезапуска службы»):
+// Resumed — Windows проснулась после сна или гибернации, в том числе после «Завершения работы» с быстрым запуском
+// (решение владельца 03.11.2026: это гибернация ядра, служба не перезапускается — VPN возвращается в то состояние,
+// которое было). Состояние автомата пережило гибернацию вместе с процессом службы; намерение (state\intent.bin) — в
+// строке журнала для сверки:
+//   - было подключено (или переподключается) — переподключение, kill switch держит по намерению пользователя;
+//   - kill switch держал без туннеля после отказа — подключение снова (с удержанием), а если держал из-за неудачного
+//     снятия (remove_failed: пользователь нажал «Отключить») — снова снять;
+//   - было «не подключено» (в том числе «Отключить» перед выключением) — остаётся отключённым, даже если включено
+//     «Подключать VPN при включении компьютера»: явное «Отключить» пользователя важнее, настройка — для настоящего
+//     включения компьютера (холодный запуск, BootMark).
+func (m *Machine) Resumed(why string) error {
+	return m.post(func(ctx context.Context) { m.resumed(ctx, why) })
+}
+
+func (m *Machine) resumed(ctx context.Context, why string) {
+	st := m.Status()
+	_, ierr := m.store.Load(StoreIntent)
+	intent := map[bool]string{true: "connected", false: "none"}[ierr == nil]
+	line := func(restoring, what string) {
+		m.log.Log(engine.LevelInfo, fmt.Sprintf("%s: restoring %s (vpn %s, kill switch %s, saved intent %s): %s", why,
+			restoring, st.State, st.KillSwitch, intent, what))
+	}
+	switch {
+	case st.State == StateConnected || st.State == StateReconnecting:
+		line("connected", "checking the connection")
+		m.reconnect(ctx, why)
+	case st.KillSwitch == KillSwitchHolding && st.KillSwitchReason == HoldRemoveFailed:
+		line("disconnected", "removing the kill switch again")
+		m.disconnect()
+	case st.State == StateFailed && st.KillSwitch == KillSwitchHolding:
+		line("connected", "the kill switch holds without a tunnel: connecting again")
+		m.stopBootRetry(false)
+		m.connectNow(ctx, true)
+	case st.State == StateConnecting || st.State == StateProbing || st.State == StateDisconnecting:
+		line(st.State, "already in progress")
+	default:
+		line("disconnected", "the vpn stays disconnected")
+		if ierr == nil {
+			m.log.Log(engine.LevelWarn, fmt.Sprintf("%s: the saved intent says connected, but the vpn was %s: clearing the intent", why, st.State))
+			m.clearIntent()
+		}
+	}
+}
+
+// Restore — сверка при запуске службы (docs/08, «Kill switch: после перезапуска службы»); connectAtBoot — это первый
+// запуск службы после включения Windows и владелец устройства включил «Подключать VPN при включении компьютера»
+// (vpn_connect_on_boot; решает служба Windows, winsvc.BootConnectAtStart):
 //   - kill switch от прошлого запуска стоит и пользователь VPN не отключал (служба упала) — kill switch держит, служба
-//     подключается снова по сохранённой ленте; не вышло — отказ, kill switch держит до «Отключить»;
+//     подключается снова по сохранённой ленте; не вышло — отказ, kill switch держит до «Отключить» (connectAtBoot тут
+//     ни при чём: фильтры без PERSISTENT перезагрузку не переживают, значит, Windows не перезагружалась);
 //   - kill switch стоит, а VPN отключали (сбой посреди отключения) — снимается;
-//   - kill switch нет, а VPN был подключён (Windows перезагрузилась: фильтры без PERSISTENT не пережили её) — VPN не
-//     подключается сам (подключение при входе в Windows — в плане), намерение сбрасывается.
-func (m *Machine) Restore() error {
+//   - connectAtBoot — подключение после включения компьютера (connectAtBoot ниже): kill switch держит с запуска службы
+//     (HoldAtBoot), отказ его не снимает — повторы, пока VPN не подключится или пользователь не нажмёт «Отключить»
+//     (решение владельца 03.11.2026; правило первой попытки здесь не действует). Фильтры, которые поставил HoldAtBoot,
+//     — не «kill switch прошлого запуска»;
+//   - kill switch нет, а VPN был подключён (Windows перезагрузилась: фильтры не пережили её) и connectAtBoot нет — VPN
+//     сам не подключается, намерение сбрасывается.
+func (m *Machine) Restore(connectAtBoot bool) error {
 	return m.post(func(ctx context.Context) {
 		leftover, err := m.run.Leftover()
 		if err != nil {
@@ -374,6 +457,8 @@ func (m *Machine) Restore() error {
 		_, ierr := m.store.Load(StoreIntent)
 		intent := ierr == nil
 		switch {
+		case connectAtBoot && m.bootHeld:
+			m.connectAtBoot(ctx)
 		case leftover && intent:
 			m.log.Log(engine.LevelWarn, "kill switch from the previous service run is holding (the vpn was not disconnected): connecting again")
 			m.holdReason = HoldServiceRestarted
@@ -383,11 +468,166 @@ func (m *Machine) Restore() error {
 			m.log.Log(engine.LevelWarn, "kill switch from the previous service run without a connected vpn: removing it")
 			m.set(func(s *Status) { s.KillSwitch, s.KillSwitchReason = KillSwitchHolding, HoldServiceRestarted })
 			m.disconnect()
+		case connectAtBoot:
+			if intent {
+				m.log.Log(engine.LevelInfo, "the vpn was connected before windows restarted")
+			}
+			m.connectAtBoot(ctx)
 		case intent:
-			m.log.Log(engine.LevelInfo, "the vpn was connected before windows restarted: not connecting by itself (connect at sign-in is planned)")
+			m.log.Log(engine.LevelInfo, "the vpn was connected before windows restarted: not connecting by itself "+
+				"(connect at windows start is off or this is not the first service start since windows started)")
 			m.clearIntent()
 		}
 	})
+}
+
+// HoldAtBoot — первое действие службы при подключении после включения компьютера (решение владельца 03.11.2026; зовёт
+// служба Windows сразу после открытия WFP, до канала и монитора сети; только до Run — поля автомата ещё ничьи):
+// kill switch «держать» по сохранённой ленте, намерение «подключено» (после сбоя службы сверка kill switch подключит
+// снова, а не снимет фильтры), состояние «подключаемся» с kill_switch: holding (boot_connect). Подключение — дальше, в
+// Restore(true). Без адреса ленты (не выполнен вход) или без сохранённой ленты подключать нечем — интернет не
+// закрывается; причину пишет connectAtBoot. Ошибка — фильтры не поставлены (kill_switch_failed): connectAtBoot
+// попробует снова и откажет с кодом.
+func (m *Machine) HoldAtBoot() error {
+	if _, err := m.source(); err != nil {
+		return nil
+	}
+	saved, have := m.saved()
+	if !have {
+		return nil
+	}
+	return m.holdAtBoot(saved.Body)
+}
+
+func (m *Machine) holdAtBoot(feed []byte) error {
+	if err := m.run.Hold(feed); err != nil {
+		m.log.Log(engine.LevelError, "connect at windows start: the internet is not closed, the kill switch is not applied: "+
+			redact.Line(err.Error()))
+		return err
+	}
+	if err := m.store.Save(StoreIntent, []byte("connected")); err != nil {
+		m.log.Log(engine.LevelError, "vpn intent not saved (after a service crash the kill switch would be removed): "+redact.Line(err.Error()))
+	}
+	m.bootHeld, m.holdReason = true, HoldBootConnect
+	m.log.Log(engine.LevelInfo, "connect at windows start: the internet is closed until the vpn connects (kill switch "+
+		"holding, boot_connect); it is removed only by connecting or by «Disconnect»")
+	m.set(func(s *Status) {
+		s.State, s.ErrorCode, s.Step = StateConnecting, "", StepFeed
+		s.KillSwitch, s.KillSwitchReason = KillSwitchHolding, HoldBootConnect
+	})
+	return nil
+}
+
+// connectAtBoot — «Подключать VPN при включении компьютера» (vpn_connect_on_boot, как BootReceiver Android; docs/07,
+// «Подключение при включении компьютера»): как «Подключить» по сохранённой ленте с выбором места и протокола из неё.
+// Каждый отказ — строка журнала с кодом, ничего не молча:
+//   - нет адреса ленты устройства (в приложении не выполнен вход, «Выйти», clear-device) — не подключается, интернет не
+//     закрывается, состояние остаётся «не подключено» (подключать нечего: так же, как autoconnect_signed_out на Android);
+//   - нет сохранённой ленты — отказ feed_missing (виден в приложении), интернет не закрывается: без ленты подключиться
+//     нечем, а запрос ленты к панели kill switch бы не пустил;
+//   - иначе kill switch держит с запуска службы (HoldAtBoot) и отказ его не снимает (решение владельца 03.11.2026, в
+//     отличие от правила первой попытки «Подключить»): нет сети мимо туннеля за BootNetworkWait — network_unavailable,
+//     отказ подключения — его код; затем повторы (scheduleBootRetry), пока VPN не подключится или пользователь не
+//     нажмёт «Отключить».
+func (m *Machine) connectAtBoot(ctx context.Context) {
+	if _, err := m.source(); err != nil {
+		code := cmpOr(Code(err), coreerr.InternalError)
+		m.log.Log(engine.LevelWarn, fmt.Sprintf("connect at windows start: not connecting (%s): %s; the internet is not "+
+			"closed; the app connects after signing in", code, redact.Line(err.Error())))
+		m.clearIntent()
+		return
+	}
+	saved, have := m.saved()
+	if !have {
+		m.log.Log(engine.LevelWarn, "connect at windows start: not connecting (feed_missing): there is no saved feed yet; "+
+			"the internet is not closed")
+		m.fail(ctx, codeErr(CodeFeedMissing, "connect at windows start: there is no saved feed"), false)
+		return
+	}
+	if !m.bootHeld {
+		if err := m.holdAtBoot(saved.Body); err != nil {
+			m.fail(ctx, err, false)
+			return
+		}
+	}
+	if !m.run.NetworkUp() {
+		m.log.Log(engine.LevelInfo, fmt.Sprintf("connect at windows start: waiting up to %s for a network outside the tunnel",
+			m.cfg.BootNetworkWait))
+		deadline := time.Now().Add(m.cfg.BootNetworkWait)
+		for !m.run.NetworkUp() {
+			if time.Now().After(deadline) {
+				m.fail(ctx, codeErr(CodeNetworkUnavailable, "connect at windows start: no network outside the tunnel in %s",
+					m.cfg.BootNetworkWait), true)
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+	}
+	m.log.Log(engine.LevelInfo, "connect at windows start (vpn_connect_on_boot): connecting with the saved feed and its choice")
+	// Не connect: состояние уже «подключаемся» (HoldAtBoot), connect принял бы его за идущее подключение.
+	m.connectNow(ctx, true)
+}
+
+// scheduleBootRetry — следующая попытка подключения при включении компьютера, пока интернет закрыт (HoldBootConnect):
+// пауза BootRetryFirst, затем вдвое дольше, не дольше BootRetryMax; строка журнала с номером попытки и паузой.
+func (m *Machine) scheduleBootRetry() {
+	m.mu.Lock()
+	if m.bootRetry != nil {
+		m.bootRetry.Stop()
+	}
+	delay := m.cfg.BootRetryFirst
+	for i := 0; i < m.bootAttempt && delay < m.cfg.BootRetryMax; i++ {
+		delay *= 2
+	}
+	delay = min(delay, m.cfg.BootRetryMax)
+	m.bootAttempt++
+	n := m.bootAttempt
+	m.bootRetry = time.AfterFunc(delay, func() {
+		if err := m.post(func(ctx context.Context) { m.retryAtBoot(ctx, fmt.Sprintf("retry %d", n)) }); err != nil {
+			m.log.Log(engine.LevelError, "connect at windows start: retry is not queued: "+err.Error())
+			m.scheduleBootRetry()
+		}
+	})
+	m.mu.Unlock()
+	m.log.Log(engine.LevelWarn, fmt.Sprintf("connect at windows start: attempt %d failed, the internet stays closed; retrying in %s "+
+		"(the kill switch holds until the vpn connects or «Disconnect»)", n, delay))
+}
+
+// stopBootRetry — отменить ждущий повтор; reset — и счёт попыток (подключено, «Отключить», автомат закрывается), без
+// него — следующая пауза продолжает рост (попытка сразу после смены сети или пробуждения).
+func (m *Machine) stopBootRetry(reset bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.bootRetry != nil {
+		m.bootRetry.Stop()
+		m.bootRetry = nil
+	}
+	if reset {
+		m.bootAttempt = 0
+	}
+}
+
+// retryAtBoot — попытка подключения при включении компьютера, пока интернет закрыт (повтор по таймеру или смена сети).
+// Состояние сменилось (подключено, «Отключить», идёт подключение) — ничего: строка журнала. Сети ещё нет — следующая
+// пауза без попытки.
+func (m *Machine) retryAtBoot(ctx context.Context, why string) {
+	st := m.Status()
+	if m.holdReason != HoldBootConnect || st.State != StateFailed || st.KillSwitch != KillSwitchHolding {
+		m.log.Log(engine.LevelDebug, fmt.Sprintf("connect at windows start: %s skipped: the vpn is %s, kill switch %s", why,
+			st.State, st.KillSwitch))
+		return
+	}
+	if !m.run.NetworkUp() {
+		m.log.Log(engine.LevelInfo, fmt.Sprintf("connect at windows start: %s: no network outside the tunnel yet", why))
+		m.scheduleBootRetry()
+		return
+	}
+	m.log.Log(engine.LevelInfo, fmt.Sprintf("connect at windows start: %s while the internet is closed: connecting", why))
+	m.connectNow(ctx, true)
 }
 
 func (m *Machine) clearIntent() {
@@ -519,6 +759,11 @@ func (m *Machine) connect(ctx context.Context, hold bool) {
 		m.log.Log(engine.LevelInfo, "connect: the vpn is already "+m.Status().State)
 		return
 	}
+	m.connectNow(ctx, hold)
+}
+
+// connectNow — подключение без проверки «уже подключается» (connect и connectAtBoot).
+func (m *Machine) connectNow(ctx context.Context, hold bool) {
 	// Kill switch уже стоит (VPN отказал после подключения, служба перезапустилась) — пользователь VPN не отключал:
 	// отказ нового подключения его тоже не снимает.
 	hold = hold || m.Status().KillSwitch != KillSwitchOff
@@ -622,6 +867,7 @@ func without(s []string, x string) []string {
 
 func (m *Machine) connected(key string, since time.Time) {
 	m.holdReason = ""
+	m.stopBootRetry(true)
 	m.set(func(s *Status) {
 		s.State, s.ErrorCode, s.Step, s.Current, s.KillSwitch, s.KillSwitchReason = StateConnected, "", "", key, KillSwitchOn, ""
 		if s.ConnectedSinceMillis == 0 {
@@ -657,9 +903,15 @@ func (m *Machine) fail(ctx context.Context, err error, hold bool) {
 		s.State, s.ErrorCode, s.Step, s.Current, s.ConnectedSinceMillis = StateFailed, code, "", "", 0
 		s.KillSwitch, s.KillSwitchReason = ks, reason
 	})
+	if hold && m.holdReason == HoldBootConnect {
+		m.scheduleBootRetry()
+	}
 }
 
 func (m *Machine) disconnect() {
+	// «Отключить» снимает и удержание подключения при включении компьютера: повторов больше нет.
+	m.stopBootRetry(true)
+	m.holdReason = ""
 	st := m.Status()
 	if st.State == StateDisconnected && st.KillSwitch == KillSwitchOff {
 		m.log.Log(engine.LevelInfo, "disconnect: the vpn is not connected")
@@ -686,6 +938,11 @@ func (m *Machine) disconnect() {
 // ни один — туннель заново (адреса нод могли смениться вместе с DNS сети) и замер; не вышло — отказ, kill switch держит.
 func (m *Machine) reconnect(ctx context.Context, why string) {
 	st := m.Status()
+	if st.State == StateFailed && st.KillSwitch == KillSwitchHolding && m.holdReason == HoldBootConnect {
+		m.stopBootRetry(false)
+		m.retryAtBoot(ctx, why)
+		return
+	}
 	if st.State != StateConnected && st.State != StateReconnecting {
 		m.log.Log(engine.LevelDebug, fmt.Sprintf("%s: the vpn is %s, nothing to reconnect", why, st.State))
 		return

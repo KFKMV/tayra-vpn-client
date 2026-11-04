@@ -22,14 +22,16 @@ class _Rule {
   final String kind;
   final RegExp pattern;
 
-  /// Совпадение, которое заменять не нужно (номер строки в стеке, время, имя типа); [Match.input] — вся строка.
+  /// Совпадение, которое заменять не нужно (номер строки в стеке, время); [Match.input] — вся строка. У имён хостов —
+  /// свой [_keepHost].
   final bool Function(Match m)? keep;
 }
 
 final _rules = <_Rule>[
   // Адрес с протоколом целиком: в нём бывают и хост, и токен ленты, и одноразовый код.
   _Rule('url', RegExp(r'\b[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"<>]+')),
-  _Rule('email', RegExp(r'[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+')),
+  // Почта — с буквенной зоной: «sing-box@v1.12.8» в пути модуля Go — не почта.
+  _Rule('email', RegExp(r'[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)*\.[a-zA-Z]{2,63}\b')),
   _Rule('token', RegExp(r'\bBearer\s+\S+', caseSensitive: false)),
   _Rule(
     'uuid',
@@ -39,10 +41,13 @@ final _rules = <_Rule>[
   ),
   _Rule('mac', RegExp(r'\b(?:[0-9a-fA-F]{2}[:\-]){5}[0-9a-fA-F]{2}\b')),
   // IPv6: «::» или не меньше пяти двоеточий — так время (10:00:00) и номера строк (12:5) не попадают. Двоеточие перед
-  // адресом допустимо («addr:2001:db8::1»), буква, цифра или точка — нет.
+  // адресом допустимо («addr:2001:db8::1»), буква, цифра или точка — нет. Зона («%wlan0») — вместе с адресом, как у
+  // панели.
   _Rule(
     'ipv6',
-    RegExp(r'(?<![\w.])(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(?![\w:])'),
+    RegExp(
+      r'(?<![\w.])(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(?:%[0-9A-Za-z]+)?(?![\w:])',
+    ),
     _notIpv6,
   ),
   _Rule('ipv4', RegExp(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')),
@@ -52,19 +57,21 @@ final _rules = <_Rule>[
     RegExp(r'(?<![\w/+\-])[A-Za-z0-9+/_\-]{32,}={0,2}(?![\w/+\-])'),
     _notKey,
   ),
-  // Имя хоста: метки через точку и буквенная зона. Файлы кода в стеке (json_reader.dart) и имена типов Go, Kotlin и
-  // protobuf (*proxyman.InboundConfig, conf.Build(, java.io.IOException — журнал службы и ядра) — не хосты.
+  // Имя хоста: метки через точку (буквы любого алфавита, цифры, «_», дефис не по краям) и последняя метка из букв или
+  // punycode (xn--…), в любом регистре; после имени — не буква, не цифра и не «_» (\b — только для латиницы).
+  // Остаётся только то, что узнаётся по виду строки (_keepHost).
   _Rule(
     'host',
     RegExp(
-      r'\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}\b',
+      r'(?:[\p{L}\p{N}_](?:[\p{L}\p{N}_\-]{0,61}[\p{L}\p{N}_])?\.)+(?:xn--[a-z0-9\-]{1,59}|\p{L}{2,63})(?![\p{L}\p{N}_])',
+      caseSensitive: false,
+      unicode: true,
     ),
-    _notHost,
   ),
 ];
 
 bool _notIpv6(Match match) {
-  final m = match[0]!;
+  final m = match[0]!.split('%').first;
   if (m.contains('::')) return m.length < 3;
   return ':'.allMatches(m).length < 5;
 }
@@ -77,26 +84,85 @@ final _lowerWord = RegExp(r'^[a-z_\-]+$');
 
 bool _notKey(Match m) => _apiPath.hasMatch(m[0]!) || _lowerWord.hasMatch(m[0]!);
 
-final _codeExt = RegExp(r'\.(dart|kt|java|go|g|so|aar|apk)$');
+// Имена хостов — политика одна с панелью (VPN-system internal/clientreports, keepHost), ядром (core/redact, hosts) и
+// службой Android (Redact.kt); общие примеры — contract/redact/redact_cases.json (копия примеров панели). Имя — метки
+// через точку (буквы любого алфавита, цифры, «_», дефис) с последней меткой из букв или punycode, в любом регистре: DNS
+// регистр не различает. Остаётся только то, что узнаётся по виду строки ([_keepHost]). Прежнее правило «последняя
+// часть похожа на имя типа» оставляло в выгрузке «edge.example.CoM» и «node.example.Cloud» (аудит 03.11.2026).
 
-/// Не хост: файл кода, указатель на тип («*», перед ним), вызов («(» после) или имя типа в последней части — с
-/// заглавной, со строчными и ещё одной заглавной или не короче 5 знаков (как redact.Line ядра). Зоны в журналах —
-/// строчными или ЗАГЛАВНЫМИ: «Example.Com» остаётся хостом.
-bool _notHost(Match m) {
-  final s = m[0]!;
-  if (_codeExt.hasMatch(s)) return true;
-  if (m.start > 0 && m.input[m.start - 1] == '*') return true;
-  if (m.end < m.input.length && m.input[m.end] == '(') return true;
-  return _typeName(s.substring(s.lastIndexOf('.') + 1));
-}
+/// Имя функции в трассировке Go: путь пакета, (*Тип). и метод (с замыканиями .func1 и параметрами [...]).
+const _goFunc =
+    r'(?:[\w.~-]+/)*[\w.~-]+?\.(?:\(\*?[\w.\[\], ]+\)\.)?[\w.\[\]{},$-]+';
 
-final _upper = RegExp('[A-Z]');
-final _lower = RegExp('[a-z]');
+/// Места текста, где имена через точку — код, а не хосты (те же выражения, что у панели и ядра): место — от начала
+/// группы 1 до конца совпадения.
+final _codeRefs = <RegExp>[
+  // Трассировка Java/Kotlin: at <класс.метод>(<файл>:<строка>), «Unknown Source», «Native Method», «SourceFile».
+  RegExp(
+    r'(?:^|[ \t])at ([\w$./<>-]+\((?:[\w$.-]+\.(?:java|kt|kts|scala|groovy)(?::\d+)?|Unknown Source(?::\d+)?|Native Method|SourceFile(?::\d+)?)\))',
+    multiLine: true,
+  ),
+  // Трассировка Go: функция с аргументами во всю строку («main.main()», «pkg.(*T).M(0x…)», «(...)»).
+  RegExp(
+    '^[ \\t]*($_goFunc\\((?:(?:0x|\\{|\\.\\.\\.)[^()\\n]*)?\\))[ \\t]*\$',
+    multiLine: true,
+  ),
+  // Трассировка Go: где запущена горутина.
+  RegExp(
+    '^[ \\t]*created by ($_goFunc(?:[ \\t]+in goroutine [0-9]+)?)[ \\t]*\$',
+    multiLine: true,
+  ),
+  // Путь к файлу: «/», «~/», «./», «../» или «C:\» в начале (не «//» — это адрес без схемы).
+  RegExp(
+    r'''(?:^|[\s"'(=\[,])((?:~|\.{1,2})?/[\w.@+~\\:-][\w.@+~/\\:-]*|[A-Za-z]:\\[\w.@+~/\\:-]*)''',
+  ),
+];
 
-bool _typeName(String tld) {
-  if (tld.length < 2 || !_upper.hasMatch(tld[0])) return false;
-  final rest = tld.substring(1);
-  return _lower.hasMatch(rest) && (_upper.hasMatch(rest) || tld.length >= 5);
+/// Места кода в [s] ([_codeRefs]): начало группы 1 (у Dart нет её позиции — она в конце совпадения без своего
+/// префикса: знака границы, «at », «created by » и пробелов) и конец совпадения.
+List<(int, int)> _codeSpans(String s) => [
+  for (final re in _codeRefs)
+    for (final m in re.allMatches(s)) (m.start + m[0]!.indexOf(m[1]!), m.end),
+];
+
+/// Имя исключения или ошибки: пакет строчными, тип с окончанием Exception или Error (java.net.UnknownHostException,
+/// *net.OpError) — зон DNS с такими окончаниями нет.
+final _throwable = RegExp(
+  r'^(?:[a-z][a-z0-9_]*\.)+(?:[A-Z][\w$]*)?(?:Exception|Error)$',
+);
+
+/// Разделяемая библиотека (libbox.so): .so — и зона Сомали, поэтому только с lib в начале.
+final _sharedLib = RegExp(r'^lib[\w+-]*\.so$', caseSensitive: false);
+
+/// Последняя часть имени, при которой «a.b» — файл, а не хост (как FileExtensions панели). Только то, что не зона
+/// DNS: .so (Сомали) и .zip (gTLD) — настоящие зоны, их здесь нет.
+final _fileExtensions =
+    'apk conf dart dat db go gz java js json kt kts log toml txt xml yaml yml'
+        .split(' ')
+        .toSet();
+
+final _identChar = RegExp(r'[\w$]');
+
+/// Индекс перед именем: «[<цифры>].» — путь в настройках (outbounds[0].tls.server_name).
+final _index = RegExp(r'\[\d+\]\.$');
+
+/// Не хост: внутри места кода, поле настроек после индекса, библиотека, имя исключения или файл.
+bool _keepHost(Match m, List<(int, int)> code) {
+  final s = m.input;
+  final name = m[0]!;
+  if (code.any((sp) => sp.$1 <= m.start && m.end <= sp.$2) ||
+      _index.hasMatch(s.substring(0, m.start)) ||
+      _sharedLib.hasMatch(name)) {
+    return true;
+  }
+  // Вложенный тип (Foo$BarException) — имя до конца идентификатора.
+  var k = m.end;
+  while (k < s.length && _identChar.hasMatch(s[k])) {
+    k++;
+  }
+  if (_throwable.hasMatch(s.substring(m.start, k))) return true;
+  final lower = name.toLowerCase();
+  return _fileExtensions.contains(lower.substring(lower.lastIndexOf('.') + 1));
 }
 
 /// Заменяет в [input] адреса, ключи, токены, UUID, почту, MAC и имена хостов пометками `[вид]`.
@@ -104,9 +170,13 @@ Redacted redactLog(String input) {
   var text = input;
   final counts = <String, int>{};
   for (final r in _rules) {
+    // Записи кода и пути — по тексту перед заменой имён хостов (адреса и ключи в нём уже заменены).
+    final spans = r.kind == 'host' ? _codeSpans(text) : const <(int, int)>[];
     text = text.replaceAllMapped(r.pattern, (m) {
       final s = m[0]!;
-      if (r.keep?.call(m) ?? false) return s;
+      if (r.kind == 'host' ? _keepHost(m, spans) : r.keep?.call(m) ?? false) {
+        return s;
+      }
       counts[r.kind] = (counts[r.kind] ?? 0) + 1;
       return r.kind == 'token' ? 'Bearer [token]' : '[${r.kind}]';
     });

@@ -377,7 +377,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(
       find.text(
-        'Payments, devices, routers and TVs, account settings. Opens in the browser — no need to sign in again.',
+        'Manage your subscription, payments, devices and account settings. Your account opens in a browser without another sign-in.',
       ),
       findsOneWidget,
     );

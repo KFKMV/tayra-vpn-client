@@ -9,9 +9,11 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tayra_vpn/l10n/app_localizations.dart';
 import 'package:tayra_vpn/src/account/device_store.dart';
 import 'package:tayra_vpn/src/account/google_sign_in.dart';
 import 'package:tayra_vpn/src/app.dart';
+import 'package:tayra_vpn/src/platform/platform.dart';
 import 'package:tayra_vpn/src/vpn/vpn_controller.dart';
 
 import 'harness.dart';
@@ -136,6 +138,8 @@ void main() {
       h.services.messenger.currentState!.clearSnackBars();
       await tester.pumpAndSettle();
       await tester.scrollUntilVisible(find.byKey(const Key('sign-out')), 200);
+      await tester.ensureVisible(find.byKey(const Key('sign-out')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('sign-out')));
       await tester.pumpAndSettle();
       expect(svc.callsOf(windowsUserA), contains('device.clear'));
@@ -246,6 +250,134 @@ void main() {
     await tester.runAsync(() async {
       await expectLater(_browserGet(back), throwsA(isA<SocketException>()));
     });
+  });
+
+  testWidgets(
+    'windows: link Google in the account over the loopback of the app (decision 02.11.2026)',
+    (tester) async {
+      final p = FakePanel()
+        ..on(
+          'POST /v1/me/google/link',
+          200,
+          '{"url": "https://accounts.google.com/o/oauth2/v2/auth?state=x", "expires_at": "2099-01-01T00:00:00Z"}',
+        )
+        ..on(
+          'POST /v1/me/google',
+          200,
+          '{"outcome": "linked", "email": "a@gmail.com"}',
+        );
+      final h = await windowsHarness(
+        panel: p,
+        service: FakeWindowsService(p.client()),
+        token: 't',
+        device: deviceRecord(),
+      );
+      await tester.pumpWidget(TayraApp(services: h.services));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('open-settings')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('open-account')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('link-google')), findsOneWidget);
+      await tester.runAsync(() async {
+        await tester.tap(find.byKey(const Key('link-google')));
+        for (var i = 0; i < 50 && h.platform.opened.isEmpty; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      });
+      expect(h.platform.opened.single.host, 'accounts.google.com');
+      final start = p.lastBody('POST /v1/me/google/link');
+      final back = Uri.parse(start['redirect_uri']! as String);
+      expect(back.host, '127.0.0.1');
+      expect(back.path, '/tayra-sign-in');
+      late int status;
+      await tester.runAsync(() async {
+        (status, _) = await _browserGet(
+          back.replace(
+            queryParameters: {
+              'google_result': 'r9',
+              'google_state': start['state']! as String,
+            },
+          ),
+        );
+        for (
+          var i = 0;
+          i < 50 && p.requests('POST /v1/me/google').isEmpty;
+          i++
+        ) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      });
+      await tester.pumpAndSettle();
+      expect(status, 200);
+      final fin = p.lastBody('POST /v1/me/google');
+      expect(fin['result'], 'r9');
+      expect(
+        pkceChallenge(fin['code_verifier']! as String),
+        start['code_challenge'],
+      );
+      expect([
+        for (final e in h.services.log.entries) e.message,
+      ], contains('google linked: linked'));
+    },
+  );
+
+  test('windows: the device of the bot package gets the model of this computer when the panel answers again', () async {
+    final p = FakePanel();
+    final svc = FakeWindowsService(p.client());
+    final h = await windowsHarness(panel: p, service: svc, token: 't');
+    final a = h.services.account;
+    final list = jsonDecode(fixture('devices')) as Map<String, Object?>;
+    final devices = (list['devices']! as List<Object?>)
+        .cast<Map<String, Object?>>();
+    devices.first
+      ..['id'] = 21
+      ..['name'] = 'Android';
+    p.on('GET /v1/devices', 200, jsonEncode(list));
+    p.on('PATCH /v1/devices/21', 204, '');
+    await a.adoptBootstrap(
+      record: AppDeviceRecord(
+        id: 21,
+        name: 'Android',
+        configUrl: Uri.parse(
+          'https://sub.example.net/sub/devtok21?format=native-v1',
+        ),
+      ),
+      feedBody: Uint8List.fromList(
+        utf8.encode('{"schema_version":1,"nodes":[]}'),
+      ),
+      apiEndpoints: const [],
+      subEndpoints: const [],
+    );
+    expect(a.device!.modelNamePending, isTrue);
+    await a.refresh();
+    expect(p.lastBody('PATCH /v1/devices/21'), {'name': 'LENOVO 20XW'});
+    expect(a.device!.name, 'LENOVO 20XW');
+    expect(a.device!.modelNamePending, isFalse);
+    // Один раз: следующее обновление имя не трогает.
+    await a.refresh();
+    expect(p.requests('PATCH /v1/devices/21'), hasLength(1));
+    // Пользователь успел переименовать устройство — имя остаётся.
+    await a.adoptBootstrap(
+      record: AppDeviceRecord(
+        id: 21,
+        name: 'Android',
+        configUrl: Uri.parse(
+          'https://sub.example.net/sub/devtok21?format=native-v1',
+        ),
+      ),
+      feedBody: Uint8List.fromList(
+        utf8.encode('{"schema_version":1,"nodes":[]}'),
+      ),
+      apiEndpoints: const [],
+      subEndpoints: const [],
+    );
+    devices.first['name'] = 'Work laptop';
+    p.on('GET /v1/devices', 200, jsonEncode(list));
+    await a.refresh();
+    expect(p.requests('PATCH /v1/devices/21'), hasLength(1));
+    expect(a.device!.name, 'Work laptop');
+    expect(a.device!.modelNamePending, isFalse);
   });
 
   testWidgets(
@@ -380,6 +512,37 @@ void main() {
       expect(svc.callsOf(windowsUserA), contains('disconnect'));
       expect(svc.killSwitch, 'off');
       expect(find.byKey(const Key('vpn-hold-disconnect')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'windows: the internet is closed since the computer started — warning line and «Disconnect» returns the internet',
+    (tester) async {
+      final p = FakePanel();
+      final svc = FakeWindowsService(p.client())
+        ..owner = windowsUserA
+        ..feedUrl = 'https://sub.example.net/sub/devtok11?format=native-v1'
+        ..state = 'failed'
+        ..errorCode = 'network_unavailable'
+        ..killSwitch = 'holding'
+        ..killSwitchReason = 'boot_connect';
+      final h = await windowsHarness(
+        panel: p,
+        service: svc,
+        token: 't',
+        device: deviceRecord(),
+      );
+      await tester.pumpWidget(TayraApp(services: h.services));
+      await tester.pumpAndSettle();
+      final l = await AppLocalizations.delegate.load(const Locale('en'));
+      expect(find.text(l.homeKillSwitchBootHolding), findsOneWidget);
+      expect(find.text(l.homeKillSwitchHolding), findsNothing);
+      await tester.tap(find.byKey(const Key('vpn-hold-disconnect')));
+      await tester.pumpAndSettle();
+      expect(svc.callsOf(windowsUserA), contains('disconnect'));
+      expect(svc.killSwitch, 'off');
+      expect(find.byKey(const Key('vpn-hold-disconnect')), findsNothing);
+      expect(find.text(l.homeKillSwitchBootHolding), findsNothing);
     },
   );
 
@@ -587,33 +750,27 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('open-leak-protection')), findsNothing);
       expect(find.byKey(const Key('open-background')), findsNothing);
-      expect(find.byKey(const Key('vpn_connect_on_boot')), findsNothing);
-      final check = tester.widget<ListTile>(
-        find.byKey(const Key('open-connection-check')),
-      );
-      expect(check.enabled, isFalse);
+      // «Подключать VPN при включении компьютера» (W3) — та же настройка, текст Windows.
       expect(
         find.descendant(
-          of: find.byKey(const Key('open-connection-check')),
-          matching: find.text('Not in the Windows version yet.'),
+          of: find.byKey(const Key('vpn_connect_on_boot')),
+          matching: find.text('Connect when the computer starts'),
         ),
         findsOneWidget,
       );
+      // «Проверки подключения» на Windows пока нет — и строки нет (не серая «пока нет»).
+      expect(find.byKey(const Key('open-connection-check')), findsNothing);
+      // Обновления (W4): их делает служба — канал и автоматическая проверка, без «Подключать VPN после обновления».
       await tester.scrollUntilVisible(
         find.byKey(const Key('check-updates')),
         200,
       );
       expect(
         tester.widget<ListTile>(find.byKey(const Key('check-updates'))).enabled,
-        isFalse,
+        isTrue,
       );
-      expect(
-        find.descendant(
-          of: find.byKey(const Key('check-updates')),
-          matching: find.text('Not in the Windows version yet.'),
-        ),
-        findsOneWidget,
-      );
+      expect(find.byKey(const Key('update_auto_check')), findsOneWidget);
+      expect(find.byKey(const Key('update_reconnect_vpn')), findsNothing);
       // Локальные настройки — те же (тема), взаимоисключение и запись — по спецификации.
       await tester.scrollUntilVisible(
         find.byKey(const Key('theme_mode-dark')),
@@ -622,20 +779,23 @@ void main() {
       await tester.tap(find.byKey(const Key('theme_mode-dark')));
       await tester.pumpAndSettle();
       expect(h.services.settings.value('theme_mode'), 'dark');
-      // Настройки устройства — с панели; правила приложений Android — только пояснение.
+      // Настройки устройства — с панели; раздела «Приложения» (правила Android) и настроек службы Android на Windows нет.
       await tester.scrollUntilVisible(
         find.byKey(const Key('open-device-settings')),
         -200,
       );
+      // Строка целиком на экране: после прокрутки вверх её край может остаться под заголовком.
+      await tester.ensureVisible(find.byKey(const Key('open-device-settings')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('open-device-settings')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('setting-vpn_routes_on')), findsOneWidget);
-      await tester.scrollUntilVisible(
-        find.byKey(const Key('apps-android-only')),
-        200,
-      );
+      expect(find.byKey(const Key('section-apps')), findsNothing);
       expect(find.byKey(const Key('setting-vpn_apps_on')), findsNothing);
       expect(find.byKey(const Key('vpn_block_notice')), findsNothing);
+      for (final key in PlatformFeatures.windows.hiddenDeviceSettings) {
+        expect(find.byKey(Key('setting-$key')), findsNothing, reason: key);
+      }
     },
   );
 

@@ -48,7 +48,10 @@ const StoreOwner = "owner"
 var ownerOnly = map[string]bool{
 	MethodConnect: true, MethodDisconnect: true, MethodDeviceSet: true, MethodDeviceClear: true, MethodWGKey: true,
 	MethodDeviceID: true, MethodFeedState: true, MethodFeedRefresh: true, MethodLogRead: true, MethodLogRetention: true,
-	MethodFeedStart: true,
+	MethodFeedStart: true, MethodBootConnect: true,
+	// Обновление программы компьютера (W4): при владельце — только он, как остальное управление; без владельца — любой
+	// принятый клиент (как device.set). Администратор компьютера может и сам запустить установщик.
+	MethodUpdateCheck: true, MethodUpdateInstall: true, MethodUpdateCancel: true, MethodUpdateState: true,
 }
 
 // Owner — владелец устройства у службы. Запись не читается (DPAPI отказал, файл испорчен) — владелец «неизвестен»:

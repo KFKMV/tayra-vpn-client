@@ -41,6 +41,7 @@ type fakeRunner struct {
 	leftover bool
 	network  bool
 	ks       string
+	holdErr  error
 }
 
 func (r *fakeRunner) call(s string) {
@@ -55,6 +56,13 @@ func (r *fakeRunner) Start(_ context.Context, _ []byte, key string) error {
 	defer r.mu.Unlock()
 	r.ks = "on"
 	return r.startErr[key]
+}
+func (r *fakeRunner) Hold([]byte) error {
+	r.call("hold")
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ks = "holding"
+	return r.holdErr
 }
 func (r *fakeRunner) Select(key string) error { r.call("select " + key); return nil }
 func (r *fakeRunner) Probe(_ context.Context, key string) error {
@@ -74,7 +82,11 @@ func (r *fakeRunner) Stop(hold bool) error {
 	return nil
 }
 func (r *fakeRunner) Leftover() (bool, error) { return r.leftover, nil }
-func (r *fakeRunner) NetworkUp() bool         { return r.network }
+func (r *fakeRunner) NetworkUp() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.network
+}
 
 func (r *fakeRunner) got() []string {
 	r.mu.Lock()
@@ -143,6 +155,8 @@ func newHarness(t *testing.T, withSource bool) *harness {
 	}
 	cfg := Defaults()
 	cfg.NetworkSettle, cfg.NetworkWait, cfg.ConnectFeedWait = time.Millisecond, 50*time.Millisecond, time.Second
+	cfg.BootNetworkWait = 1500 * time.Millisecond
+	cfg.BootRetryFirst, cfg.BootRetryMax = 40*time.Millisecond, 100*time.Millisecond
 	h.m = New(cfg, h.log, h.store, h.feeds, h.run, func(s Status) {
 		h.mu.Lock()
 		h.seen = append(h.seen, s)
@@ -323,7 +337,7 @@ func TestRestore(t *testing.T) {
 	if err := h.store.Save(StoreIntent, []byte("connected")); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.m.Restore(); err != nil {
+	if err := h.m.Restore(false); err != nil {
 		t.Fatal(err)
 	}
 	if s := h.wait(t, StateConnected); s.KillSwitch != KillSwitchOn {
@@ -342,7 +356,7 @@ func TestRestore(t *testing.T) {
 	if err := h2.store.Save(StoreIntent, []byte("connected")); err != nil {
 		t.Fatal(err)
 	}
-	if err := h2.m.Restore(); err != nil {
+	if err := h2.m.Restore(false); err != nil {
 		t.Fatal(err)
 	}
 	if s := h2.wait(t, StateFailed); s.KillSwitch != KillSwitchHolding || s.KillSwitchReason != HoldServiceRestarted {
@@ -352,7 +366,7 @@ func TestRestore(t *testing.T) {
 	// Фильтры остались, а VPN отключали — снимаются.
 	h3 := newHarness(t, true)
 	h3.run.leftover = true
-	if err := h3.m.Restore(); err != nil {
+	if err := h3.m.Restore(false); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)

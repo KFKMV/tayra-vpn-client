@@ -103,13 +103,17 @@ func (d *DeviceIDs) id() (string, error) {
 }
 
 // modelName — «Производитель Модель» из строк BIOS; заглушки производителей плат («To be filled by O.E.M.», «System
-// Product Name», «Default string») и пустые строки не в счёт. Ничего годного — "".
+// Product Name», «Default string») и пустые строки не в счёт. Производитель — коротким именем (shortVendor):
+// «Gigabyte Technology Co., Ltd.» + «B550 AORUS PRO V2» → «Gigabyte B550 AORUS PRO V2». Ничего годного — "".
 func modelName(manufacturer, product string) string {
 	var parts []string
-	for _, s := range []string{manufacturer, product} {
+	for i, s := range []string{manufacturer, product} {
 		s = strings.Join(strings.Fields(s), " ")
 		if s == "" || biosPlaceholder(s) {
 			continue
+		}
+		if i == 0 {
+			s = shortVendor(s)
 		}
 		if len(parts) == 1 && strings.HasPrefix(strings.ToLower(s), strings.ToLower(parts[0])) {
 			parts[0] = s // «LENOVO» + «LENOVO 20XW» — без повтора
@@ -123,6 +127,54 @@ func modelName(manufacturer, product string) string {
 		out = out[:64]
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// vendorNames — короткие имена производителей, которых в BIOS пишут длинно или заглавными; ключ — начало строки
+// производителя в нижнем регистре.
+var vendorNames = []struct{ prefix, name string }{
+	{"micro-star international", "MSI"},
+	{"asustek", "ASUS"},
+	{"hewlett-packard", "HP"},
+	{"lenovo", "Lenovo"},
+	{"dell", "Dell"},
+	{"acer", "Acer"},
+	{"asrock", "ASRock"},
+	{"gigabyte", "Gigabyte"},
+	{"microsoft", "Microsoft"},
+	{"samsung", "Samsung"},
+	{"huawei", "Huawei"},
+	{"xiaomi", "Xiaomi"},
+	{"fujitsu", "Fujitsu"},
+	{"toshiba", "Toshiba"},
+	{"apple", "Apple"},
+}
+
+// legalWords — хвостовые слова в названии производителя, которые в имени устройства не нужны («Co., Ltd.», «Inc.»,
+// «Corporation», «Technology» и т. п.); сравнение — без точек и запятых, в нижнем регистре.
+var legalWords = map[string]bool{
+	"co": true, "ltd": true, "inc": true, "corp": true, "corporation": true, "limited": true, "gmbh": true,
+	"llc": true, "ag": true, "sa": true, "bv": true, "plc": true, "technology": true, "technologies": true,
+	"computer": true, "computers": true, "international": true, "electronics": true,
+}
+
+// shortVendor — короткое имя производителя: известное (vendorNames) или строка без хвостовых юридических слов
+// (legalWords); первое слово остаётся всегда, а строка без таких слов — как есть.
+func shortVendor(s string) string {
+	l := strings.ToLower(s)
+	for _, v := range vendorNames {
+		if strings.HasPrefix(l, v.prefix) {
+			return v.name
+		}
+	}
+	words := strings.Fields(s)
+	n := len(words)
+	for n > 1 && legalWords[strings.ToLower(strings.Trim(words[n-1], ".,"))] {
+		n--
+	}
+	if n == len(words) {
+		return s
+	}
+	return strings.TrimRight(strings.Join(words[:n], " "), ".,")
 }
 
 func biosPlaceholder(s string) bool {

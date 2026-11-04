@@ -239,6 +239,10 @@ String? _app(
     // Вход на компьютере через браузер с возвратом на loopback (account/loopback_sign_in.dart).
     case 'loopback_unavailable':
       return l.errorLoopbackUnavailable;
+    // Запуск Tayra при входе в Windows (platform/windows/autostart.dart; docs/05-errors.md, «Windows: трей, автозапуск,
+    // уведомления»): запись HKCU\…\Run не записалась или путь приложения для неё не годится.
+    case 'autostart_unavailable' || 'autostart_path_invalid':
+      return l.errorAutostartUnavailable;
     case 'loopback_timeout':
       return l.errorLoopbackTimeout;
     case 'loopback_request_invalid':
@@ -258,6 +262,8 @@ String? _app(
       return l.errorBrowserUnavailable;
     case 'share_unavailable':
       return l.errorShareUnavailable;
+    case 'save_unavailable':
+      return l.errorSaveUnavailable;
     case 'apps_list_unavailable':
       return l.errorAppsListUnavailable;
     // Вход через бота без доступа к панели (docs/05-errors.md, «Вход через бота без панели»).
@@ -324,6 +330,17 @@ String? _app(
       return l.errorUpdateInstallStorage;
     case 'update_settings_unavailable':
       return l.errorUpdateSettingsUnavailable;
+    // Обновление службой Windows (W4; docs/05-errors.md, «Обновления Windows»).
+    case 'update_off':
+      return l.errorUpdateOff;
+    case 'update_busy':
+      return l.errorUpdateBusy;
+    case 'update_not_available':
+      return l.errorUpdateNotAvailable;
+    case 'update_signature_invalid':
+      return l.errorUpdateSignatureInvalid;
+    case 'update_installer_failed':
+      return l.errorUpdateInstallerFailed;
   }
   return null;
 }

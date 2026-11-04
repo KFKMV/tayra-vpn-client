@@ -99,7 +99,9 @@ class UpdateAvailableBanner extends StatelessWidget {
 /// обновления». Под выпуском — «Что нового»: заметки выпуска целиком на языке интерфейса (правило [releaseNotesFor]);
 /// заметок нет — только номер версии. Перед «Установить» — пояснение об окне Google Play Защиты (оно не наше: Android
 /// показывает его для приложений не из Google Play). Загрузка не удалась ни с одного источника
-/// ([UpdateController.deliveryFailed]) — «Не скачивается?» с кнопкой бота: APK в Telegram-боте (bot_apk.dart).
+/// ([UpdateController.deliveryFailed]) — «Не скачивается?» с кнопкой бота: APK в Telegram-боте (bot_apk.dart). Windows
+/// ([UpdateController.service]): «Установить» — служба скачивает, сверяет и запускает установщик; пояснение о том, как
+/// идёт установка, и предупреждение у беты без подписи.
 class UpdateScreen extends StatefulWidget {
   const UpdateScreen({super.key, required this.services, this.check = false});
 
@@ -223,6 +225,7 @@ class _UpdateScreenState extends State<UpdateScreen>
                   const SizedBox(height: 12),
                 ],
                 ..._status(context, l, f),
+                ..._windowsNotes(context, l),
                 if (e != null) ErrorText(updateErrorText(l, e)),
                 if (u.needsPermission) ...[
                   Text(l.updatePermission, key: const Key('update-permission')),
@@ -297,8 +300,36 @@ class _UpdateScreenState extends State<UpdateScreen>
         style: Theme.of(context).textTheme.bodySmall,
       ),
     ],
-    UpdatePhase.installing => [Text(l.updateInstalling)],
+    UpdatePhase.installing => [
+      Text(
+        u.service == null ? l.updateInstalling : l.updateInstallingWindows,
+        key: const Key('update-installing'),
+      ),
+    ],
   };
+
+  /// Windows: до «Установить» — как идёт обновление службой и, у беты без подписи, предупреждение SmartScreen.
+  List<Widget> _windowsNotes(BuildContext context, AppLocalizations l) {
+    if (u.service == null || u.phase != UpdatePhase.available) {
+      return const [];
+    }
+    return [
+      Text(
+        l.updateWindowsInstallNote,
+        key: const Key('update-windows-note'),
+        style: Theme.of(context).textTheme.bodySmall,
+      ),
+      if (u.authenticode == 'unsigned') ...[
+        const SizedBox(height: 8),
+        Text(
+          l.updateWindowsUnsigned,
+          key: const Key('update-windows-unsigned'),
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+      ],
+      const SizedBox(height: 8),
+    ];
+  }
 
   /// Запасной канал: загрузка не дошла ни до одного источника — APK у Telegram-бота (docs/07, «APK в Telegram-боте»).
   List<Widget> _bot(BuildContext context, AppLocalizations l) {
@@ -346,10 +377,11 @@ class _UpdateScreenState extends State<UpdateScreen>
       ),
     );
     return [
+      // Windows: «Установить» — служба скачивает, проверяет и запускает установщик одним действием.
       if (u.phase == UpdatePhase.available)
         button(
           'update-download',
-          l.updateDownload,
+          u.service == null ? l.updateDownload : l.updateInstall,
           () => unawaited(u.download()),
         ),
       if (u.phase == UpdatePhase.downloading)

@@ -1,19 +1,21 @@
 // Package redact — очистка строк журнала от параметров серверов (правила проекта, «Безопасность и приватность»):
-// адреса IPv4 и IPv6, имена хостов, UUID, ключи и пароли (base64 и hex от 16 знаков) заменяются метками. Через Line
+// адреса IPv4 и IPv6, имена хостов, почта, UUID, ключи и пароли (base64 и hex от 16 знаков) заменяются метками. Через Line
 // проходит всё, что приходит в журнал службы из движков (sing-box, Xray-core, amneziawg-go): их сообщения пишут адреса
 // и имена сайтов, а журнал приложения их хранить не должен.
 //
-// Метки — явные («[ip]», «[host]», «[uuid]», «[secret]»): по журналу видно, что значение было и его убрали.
+// Метки — явные («[ip]», «[host]», «[url]», «[email]», «[uuid]», «[secret]»): по журналу видно, что значение было и его
+// убрали.
 package redact
 
 import (
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 )
 
-// Порядок важен (Line): UUID, URL и секреты — раньше адресов (в них бывают точки и двоеточия), IPv6 (ipv6) — раньше
-// IPv4 (в IPv6 бывает IPv4 в конце: ::ffff:192.0.2.1) и имён.
+// Порядок важен (Line): UUID, URL, почта и секреты — раньше адресов (в них бывают точки и двоеточия), IPv6 (ipv6) —
+// раньше IPv4 (в IPv6 бывает IPv4 в конце: ::ffff:192.0.2.1), имена хостов (hosts) — последними.
 var rules = []struct {
 	re   *regexp.Regexp
 	mark string
@@ -22,13 +24,22 @@ var rules = []struct {
 	// URL целиком: в пути и запросе бывают токены (адрес ленты /sub/<токен>).
 	{regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+`), "[url]"},
 	{regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`), "[ip]"},
-	// Имена хостов: метки через точку и домен верхнего уровня из букв.
-	{regexp.MustCompile(`(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\b`), "[host]"},
+	// Почта (как у панели): адрес пользователя — не параметр сервера, но и в журнал поддержки он не нужен.
+	{regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}`), "[email]"},
 }
 
 // secret — кандидат в ключ или пароль: base64 (стандартный и URL) или hex от 16 знаков. Заменяется, только если похож
 // на случайный (есть цифра, обе буквы регистра или «=» в конце): так слова вроде xtls-rprx-vision остаются в журнале.
 var secret = regexp.MustCompile(`[A-Za-z0-9+/_-]{16,}={0,2}`)
+
+// errorClassName — имя класса исключения или ошибки из одних букв (UnknownHostException, OutOfMemoryError): не
+// секрет, хоть в нём и обе буквы регистра. Без этого «java.net.UnknownHostException» в стеке службы Android
+// становилось «[host].[secret]», и причина сбоя терялась.
+var errorClassName = regexp.MustCompile(`^[A-Za-z]+(?:Exception|Error)$`)
+
+// pathLike — путь из коротких частей строчными («/data/user/0/com» в пути приложения Android): не секрет, хоть в нём и
+// есть цифра. У ключа base64 со «/» есть заглавные буквы.
+var pathLike = regexp.MustCompile(`^/?[a-z0-9_-]{1,24}(?:/[a-z0-9_-]{1,24})+/?$`)
 
 func randomLooking(s string) bool {
 	var digit, upper, lower bool
@@ -51,8 +62,9 @@ func randomLooking(s string) bool {
 func Line(s string) string {
 	s = rules[0].re.ReplaceAllString(s, rules[0].mark)
 	s = rules[1].re.ReplaceAllString(s, rules[1].mark)
+	s = rules[3].re.ReplaceAllString(s, rules[3].mark)
 	s = secret.ReplaceAllStringFunc(s, func(m string) string {
-		if randomLooking(m) {
+		if randomLooking(m) && !errorClassName.MatchString(m) && !pathLike.MatchString(m) {
 			return "[secret]"
 		}
 		return m
@@ -113,55 +125,114 @@ func wordByte(c byte) bool {
 	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
-// hosts — имена хостов меткой [host], кроме имён типов и функций Go и protobuf, похожих на имена: «*proxyman.InboundConfig»
-// (указатель), «conf.Build(» (вызов), «serial.TypedMessage», «java.io.IOException» (последняя часть — имя типа,
-// [typeName]). Иначе
-// причина ошибки движка («*proxyman.InboundConfig is not registered») терялась бы в журнале. Имя хоста в такой форме
-// не бывает: домены верхнего уровня не CamelCase.
+// hosts — имена хостов меткой [host]. Политика одна у панели (VPN-system internal/clientreports, keepHost), ядра,
+// службы Android (Redact.kt) и выгрузки журнала (redact.dart); общие примеры — contract/redact/redact_cases.json (копия
+// примеров панели). Имя — метки через точку (буквы любого алфавита, цифры, «_», дефис) с последней меткой из букв или
+// punycode, в любом регистре: DNS регистр не различает. Остаётся только то, что узнаётся по виду строки (keepHost).
+// Прежнее правило «последняя часть похожа на имя типа» оставляло «edge.example.CoM» и «node.example.Cloud» (аудит
+// 03.11.2026).
 func hosts(s string) string {
-	re := rules[3].re
-	var b []byte
-	last := 0
-	for _, m := range re.FindAllStringIndex(s, -1) {
-		if goIdent(s, m[0], m[1]) {
-			continue
-		}
-		b = append(b, s[last:m[0]]...)
-		b = append(b, rules[3].mark...)
-		last = m[1]
-	}
-	if b == nil {
+	matches := hostRe.FindAllStringSubmatchIndex(s, -1)
+	if matches == nil {
 		return s
 	}
-	return string(append(b, s[last:]...))
+	code := codeSpans(s)
+	var b strings.Builder
+	last := 0
+	for _, m := range matches {
+		i, j := m[2], m[3]
+		if keepHost(s, i, j, code) {
+			continue
+		}
+		b.WriteString(s[last:i])
+		b.WriteString("[host]")
+		last = j
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
-func goIdent(s string, start, end int) bool {
-	if start > 0 && s[start-1] == '*' {
-		return true
-	}
-	if end < len(s) && s[end] == '(' {
-		return true
-	}
-	name := s[start:end]
-	return typeName(name[strings.LastIndexByte(name, '.')+1:])
+// hostLabel — метка имени: буквы любого алфавита, цифры, «_» (служебные имена _acme-challenge) и дефис не по краям.
+const hostLabel = `[\p{L}\p{N}_](?:[\p{L}\p{N}_-]{0,61}[\p{L}\p{N}_])?`
+
+// hostRe — имя (группа 1) и знак после него (не буква, не цифра и не «_») или конец текста: \b в Go — только для
+// латиницы, а имя бывает и кириллицей («пример.рф»).
+var hostRe = regexp.MustCompile(`(?i)((?:` + hostLabel + `\.)+(?:xn--[a-z0-9-]{1,59}|\p{L}{2,63}))(?:[^\p{L}\p{N}_]|$)`)
+
+// goFunc — имя функции в трассировке Go: путь пакета, (*Тип). и метод (с замыканиями .func1 и параметрами [...]).
+const goFunc = `(?:[\w.~-]+/)*[\w.~-]+?\.(?:\(\*?[\w.\[\], ]+\)\.)?[\w.\[\]{},$-]+`
+
+// codeRefs — места текста, где имена через точку — код, а не хосты: место — от начала группы 1 до конца совпадения.
+// Те же выражения — у панели, в Redact.kt и redact.dart.
+var codeRefs = []*regexp.Regexp{
+	// Трассировка Java/Kotlin: at <класс.метод>(<файл>:<строка>), «Unknown Source», «Native Method», «SourceFile».
+	regexp.MustCompile(`(?m)(?:^|[ \t])at ([\w$./<>-]+\((?:[\w$.-]+\.(?:java|kt|kts|scala|groovy)(?::\d+)?|Unknown Source(?::\d+)?|Native Method|SourceFile(?::\d+)?)\))`),
+	// Трассировка Go: функция с аргументами во всю строку («main.main()», «pkg.(*T).M(0x…)», «(...)»).
+	regexp.MustCompile(`(?m)^[ \t]*(` + goFunc + `\((?:(?:0x|\{|\.\.\.)[^()\n]*)?\))[ \t]*$`),
+	// Трассировка Go: где запущена горутина.
+	regexp.MustCompile(`(?m)^[ \t]*created by (` + goFunc + `(?:[ \t]+in goroutine [0-9]+)?)[ \t]*$`),
+	// Путь к файлу: «/», «~/», «./», «../» или «C:\» в начале (не «//» — это адрес без схемы).
+	regexp.MustCompile(`(?:^|[\s"'(=\[,])((?:~|\.{1,2})?/[\w.@+~\\:-][\w.@+~/\\:-]*|[A-Za-z]:\\[\w.@+~/\\:-]*)`),
 }
 
-// typeName — последняя часть похожа на имя типа, а не на зону: с заглавной, со строчными и ещё одной заглавной
-// (InboundConfig, IOException) или не короче 5 знаков (Build, Exception). Зоны в журналах — строчными или ЗАГЛАВНЫМИ;
-// «Example.Com» и «Example.Info» остаются хостами.
-func typeName(tld string) bool {
-	if len(tld) < 2 || tld[0] < 'A' || tld[0] > 'Z' {
-		return false
-	}
-	var lower, upper bool
-	for i := 1; i < len(tld); i++ {
-		switch c := tld[i]; {
-		case c >= 'a' && c <= 'z':
-			lower = true
-		case c >= 'A' && c <= 'Z':
-			upper = true
+var (
+	// throwableRe — имя исключения или ошибки: пакет строчными, тип с окончанием Exception или Error
+	// (java.net.UnknownHostException, *net.OpError) — зон DNS с такими окончаниями нет.
+	throwableRe = regexp.MustCompile(`^(?:[a-z][a-z0-9_]*\.)+(?:[A-Z][\w$]*)?(?:Exception|Error)$`)
+	// sharedLibRe — разделяемая библиотека (libbox.so): .so — и зона Сомали, поэтому только с lib в начале.
+	sharedLibRe = regexp.MustCompile(`(?i)^lib[\w+-]*\.so$`)
+)
+
+// fileExtensions — последняя часть имени, при которой «a.b» — файл, а не хост (как FileExtensions панели). Только то,
+// что не зона DNS: .so (Сомали) и .zip (gTLD) — настоящие зоны, их здесь нет.
+var fileExtensions = []string{"apk", "conf", "dart", "dat", "db", "go", "gz", "java", "js", "json", "kt", "kts", "log",
+	"toml", "txt", "xml", "yaml", "yml"}
+
+// keepHost — имя s[i:j] не хост: внутри места кода (codeRefs), поле настроек после индекса (outbounds[0].tls),
+// библиотека, имя исключения или файл.
+func keepHost(s string, i, j int, code [][2]int) bool {
+	for _, sp := range code {
+		if sp[0] <= i && j <= sp[1] {
+			return true
 		}
 	}
-	return lower && (upper || len(tld) >= 5)
+	if afterIndex(s, i) || sharedLibRe.MatchString(s[i:j]) {
+		return true
+	}
+	// Вложенный тип (Foo$BarException) — имя до конца идентификатора.
+	k := j
+	for k < len(s) && (wordByte(s[k]) || s[k] == '$') {
+		k++
+	}
+	if throwableRe.MatchString(s[i:k]) {
+		return true
+	}
+	name := strings.ToLower(s[i:j])
+	return slices.Contains(fileExtensions, name[strings.LastIndexByte(name, '.')+1:])
+}
+
+// codeSpans — места кода в s (codeRefs): от начала группы 1 до конца совпадения.
+func codeSpans(s string) [][2]int {
+	var all [][2]int
+	for _, re := range codeRefs {
+		for _, m := range re.FindAllStringSubmatchIndex(s, -1) {
+			all = append(all, [2]int{m[2], m[1]})
+		}
+	}
+	return all
+}
+
+// afterIndex — имя сразу после индекса «[<цифры>].»: путь в настройках (outbounds[0].tls.server_name).
+func afterIndex(s string, i int) bool {
+	if i < 4 || s[i-1] != '.' || s[i-2] != ']' {
+		return false
+	}
+	k := i - 3
+	for k >= 0 && s[k] >= '0' && s[k] <= '9' {
+		k--
+	}
+	return k >= 0 && k < i-3 && s[k] == '['
 }

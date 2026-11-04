@@ -40,6 +40,9 @@ type runner struct {
 	cacheDir string
 	dns      string
 	probeURL string
+	// logLevel — уровень журнала движков: у службы — EngineLogLevel (подробности соединений с адресами не нужны); другой
+	// задаёт только живой тест системы (NewRunner), чтобы видеть соединения sing-box.
+	logLevel string
 
 	mu    sync.Mutex
 	t     *tunnel.Tunnel
@@ -47,6 +50,20 @@ type runner struct {
 }
 
 var _ service.Runner = (*runner)(nil)
+
+// EngineLogLevel — уровень журнала движков службы (tunnel.Options.LogLevel; docs/07, «Служба Windows»).
+const EngineLogLevel = "warn"
+
+// NewRunner — runner службы по готовым частям: сессия WFP fw, монитор сети mon, защита сокетов prot (NewProtector по mon
+// или NewFixedProtector), ключи WireGuard keys, папка кэша sing-box, DNS туннеля, адрес замера и уровень журнала движков.
+// Служба собирает свой runner по шагам (service_windows.go: WFP — первым, монитор — после «держать при включении»), живой
+// тест системы на раннере CI (core/tunnel, live_system_windows_test.go) — этой функцией: Start, Probe, Select и Stop у них
+// один код, тот же конфиг sing-box, тот же kill switch.
+func NewRunner(log engine.Logger, fw *firewall.Firewall, mon *winnet.Monitor, prot *winnet.Protector, keys *service.WGKeys,
+	cacheDir, dns, probeURL, logLevel string) service.Runner {
+	return &runner{log: log, fw: fw, mon: mon, prot: prot, keys: keys, cacheDir: cacheDir, dns: dns, probeURL: probeURL,
+		logLevel: logLevel}
+}
 
 // platform — tunnel.Platform службы: protect — привязка к сети мимо TUN, DNS имён нод — через неё же.
 type platform struct {
@@ -111,6 +128,27 @@ func (r *runner) apply(rules firewall.Rules, what string) error {
 	return nil
 }
 
+// Hold — kill switch «держать» без туннеля (подключение при включении компьютера, service.Machine.HoldAtBoot): те же
+// правила, что первый шаг Start, — локальная сеть и tun_exclude из ленты, сокеты службы — только DNS имён нод. Нужна
+// только сессия WFP: монитор сети и сборка Windows проверяются при подключении (Start).
+func (r *runner) Hold(feed []byte) error {
+	if r.fwErr != nil {
+		return &service.CodeError{Code: service.CodeKillSwitchFailed, Message: "wfp: " + redact.Line(r.fwErr.Error())}
+	}
+	h, err := holdRules(feed)
+	if err != nil {
+		return err
+	}
+	h.ServiceAnywhere = false
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.apply(h, "holding (connect at windows start)"); err != nil {
+		return err
+	}
+	r.rules = h
+	return nil
+}
+
 func (r *runner) Start(ctx context.Context, feed []byte, key string) error {
 	if err := r.ready(); err != nil {
 		return err
@@ -136,7 +174,7 @@ func (r *runner) Start(ctx context.Context, feed []byte, key string) error {
 	r.rules = hold
 	start := time.Now()
 	t, err := tunnel.Start(ctx, 0, feed, tunnel.Options{DNS: r.dns, Endpoint: key, WGPrivateKey: r.keys.Private(),
-		CacheDir: r.cacheDir, LogLevel: "warn"}, platform{log: r.log, prot: r.prot})
+		CacheDir: r.cacheDir, LogLevel: r.logLevel}, platform{log: r.log, prot: r.prot})
 	if err != nil {
 		return err
 	}
@@ -189,10 +227,26 @@ func (r *runner) Probe(ctx context.Context, key string) error {
 		timeout = time.Until(dl)
 	}
 	res, err := t.Probe(ctx, key, r.probeURL, timeout)
-	if err == nil {
-		r.log.Log(engine.LevelInfo, fmt.Sprintf("probe %s: HTTP %d in %d ms (warm-up %d ms)", key, res.Status, res.Millis, res.WarmupMillis))
+	if err != nil {
+		return err
 	}
-	return err
+	r.log.Log(engine.LevelInfo, fmt.Sprintf("probe %s: HTTP %d in %d ms (warm-up %d ms)", key, res.Status, res.Millis, res.WarmupMillis))
+	// Вход ответил — этого мало: замер набирает выход движка напрямую, мимо TUN, маршрутов и DNS системы. «Подключено»
+	// — только если и программы пользователя ходят через TUN (полевой отчёт 0.9.2, 03.11.2026: «подключено», а трафик
+	// компьютера в туннель не шёл). Срок — остаток срока замера (probe_timeout автомата: оба шага в нём).
+	if dl, ok := ctx.Deadline(); ok {
+		timeout = time.Until(dl)
+	}
+	sys, err := tunnel.SystemProbe(ctx, r.probeURL, netip.AddrPortFrom(tunnel.TunDNS, 53), timeout)
+	if err != nil {
+		r.log.Log(engine.LevelError, fmt.Sprintf("system path %s: programs do not reach the internet through the tun "+
+			"(dns of the adapter %d ms, http %d ms): %s; the variant does not count as connected", key, sys.DNSMillis, sys.HTTPMillis,
+			redact.Line(err.Error())))
+		return err
+	}
+	r.log.Log(engine.LevelInfo, fmt.Sprintf("system path %s: dns of the tun adapter in %d ms, HTTP %d through the system routes in %d ms",
+		key, sys.DNSMillis, sys.Status, sys.HTTPMillis))
+	return nil
 }
 
 func (r *runner) Stop(hold bool) error {

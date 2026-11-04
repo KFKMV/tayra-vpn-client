@@ -8,6 +8,7 @@ import '../../l10n/app_localizations.dart';
 import '../account/account_controller.dart';
 import '../app.dart';
 import '../settings/local_settings.dart';
+import '../theme/tayra_theme.dart';
 import '../vpn/vpn_controller.dart';
 import '../widgets/common.dart';
 import '../widgets/unsaved_changes.dart';
@@ -16,7 +17,8 @@ import 'app_picker_screen.dart';
 /// Режим маршрутизации — переключатель со своим списком (VPN-system docs/04, «Маршрутизация — переключатели со своими
 /// списками», миграция 00095): ключ переключателя → ключ списка. В описании настроек панели (`GET /v1/settings`) этой
 /// связи нет — она здесь, по правилам панели (internal/devices/settings.go). Список показывается строкой «N записей ›»
-/// под включённым переключателем; выключенный режим свой список хранит (панель его не стирает).
+/// под переключателем — и при выключенном режиме: его можно посмотреть и подготовить заранее (панель его хранит и не
+/// стирает), действует он только при включённом.
 const switchLists = {
   'vpn_routes_on': 'vpn_routes',
   'direct_routes_on': 'direct_routes',
@@ -408,7 +410,7 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
   bool _appsList(SettingSpec spec) =>
       (spec.items[Device.typeApp] ?? const []).contains(itemApp);
 
-  /// Строка списка под включённым переключателем: «N записей ›», по нажатию — редактор.
+  /// Строка списка под переключателем режима (включённым или выключенным): «N записей ›», по нажатию — редактор.
   Widget _listRow(
     AppLocalizations l,
     SettingSpec spec,
@@ -437,7 +439,9 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
     final listKey = switchLists[spec.key];
     switch (spec.kind) {
       case SettingSpec.kindBool when v is bool && listKey != null:
-        // Режим со своим списком: галочка, под ней (если включён) — строка списка.
+        // Режим со своим списком: галочка, под ней — строка списка. Список виден и правится и при выключенном режиме
+        // (полевой отчёт 02.11.2026: «Без интернета» без записей нельзя было подготовить заранее): панель хранит его,
+        // а действует он только при включённом.
         final listSpec = _spec(listKey);
         final list = values[listKey];
         return [
@@ -461,7 +465,7 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
                 style: small,
               ),
             ),
-          if (v && listSpec != null && list is List)
+          if (listSpec != null && list is List)
             _listRow(l, listSpec, [for (final x in list) '$x'], values),
         ];
       case SettingSpec.kindBool when v is bool:
@@ -577,7 +581,7 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
           Text(
             title,
             style: theme.textTheme.titleSmall?.copyWith(
-              color: theme.colorScheme.primary,
+              color: accentText(theme.colorScheme),
             ),
           ),
           if (hint != null) ...[
@@ -591,6 +595,22 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
           ],
         ],
       ),
+    );
+  }
+
+  bool _hiddenLogged = false;
+
+  /// Скрытые на этой платформе настройки ([PlatformFeatures.hiddenDeviceSettings]) — одной строкой журнала за экран.
+  void _logHidden(Set<String> hidden, List<SettingSpec> all) {
+    if (_hiddenLogged || hidden.isEmpty) return;
+    _hiddenLogged = true;
+    final present = [
+      for (final x in all)
+        if (hidden.contains(x.key)) x.key,
+    ];
+    if (present.isEmpty) return;
+    s.log.info(
+      'device settings: not shown on ${s.platform.features.name}: ${present.join(', ')} (they do not apply here)',
     );
   }
 
@@ -616,7 +636,12 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
           if (specs == null || values == null) {
             return const Center(child: CircularProgressIndicator());
           }
-          final all = specs.forType(Device.typeApp);
+          final hidden = s.platform.features.hiddenDeviceSettings;
+          final all = [
+            for (final x in specs.forType(Device.typeApp))
+              if (!hidden.contains(x.key)) x,
+          ];
+          _logHidden(hidden, specs.forType(Device.typeApp));
           final byKey = {for (final x in all) x.key: x};
           // Списки режимов показываются под своим переключателем, не отдельно.
           final shownElsewhere = {
@@ -649,8 +674,7 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
                 l.deviceSettingsSectionSites,
                 l.deviceSettingsSectionSitesHint,
               ),
-              // Правила приложений — пакеты Android: на Windows VPN для всего компьютера (служба пишет это в журнал), так
-              // что раздел — только пояснение, без переключателей (docs/08, «Интерфейс на Windows»).
+              // Правила приложений — пакеты Android (docs/08, «Интерфейс на Windows»).
               if (s.platform.features.perAppRules) ...[
                 ...section(
                   'apps',
@@ -658,16 +682,9 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
                   l.deviceSettingsSectionAppsHint,
                 ),
                 _blockNoticeTile(l),
-              ] else if (settingSections['apps']!.any(byKey.containsKey)) ...[
-                _header('apps', l.deviceSettingsSectionApps, null),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                  child: Text(
-                    l.deviceSettingsAppsAndroidOnly,
-                    key: const Key('apps-android-only'),
-                  ),
-                ),
               ],
+              // На Windows раздела «Приложения» нет совсем (решение владельца 03.11.2026: раздел с одним пояснением
+              // лишний): VPN — для всего компьютера, правила приложений — пакеты Android.
               if (rest.isNotEmpty) ...[
                 _header('more', l.deviceSettingsSectionMore, null),
                 for (final x in rest) ..._tiles(l, x, values),

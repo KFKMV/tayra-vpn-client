@@ -163,7 +163,11 @@ void main() {
         _journal(h),
         contains('"standard_2m" is not among the plans on sale'),
       );
-      // Одна валюта (USD, как в кабинете), скидка — только ненулевая.
+      // Одна валюта (USD, как в кабинете), скидка — только ненулевая. Тарифы — под сводкой подписки.
+      await tester.scrollUntilVisible(
+        find.text(r'up to 5 devices · $9.99 · $3.33 per month · Save 16%'),
+        200,
+      );
       expect(find.text(r'up to 5 devices · $3.99'), findsOneWidget);
       expect(
         find.text(r'up to 5 devices · $9.99 · $3.33 per month · Save 16%'),
@@ -176,6 +180,9 @@ void main() {
       expect(_journal(h), contains('plan standard_12m has no USD price'));
 
       // «Устройства: 2 из 5» ведёт к списку; лишнее удаляется, это устройство — нет.
+      // Обратно к началу: «Устройства» — в сводке наверху.
+      await tester.drag(find.byType(ListView).last, const Offset(0, 3000));
+      await tester.pumpAndSettle();
       expect(find.text('Devices: 2 of 5'), findsOneWidget);
       await tester.tap(find.byKey(const Key('open-devices')));
       await tester.pumpAndSettle();

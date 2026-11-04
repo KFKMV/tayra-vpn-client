@@ -209,6 +209,14 @@ class JankWatch {
     _eventAt = _now();
   }
 
+  /// Экран сверху, последнее действие и событие — для строк зависаний из других источников (слежение за главным потоком
+  /// Windows, platform/windows/main_thread_watch.dart): тот же вид, что в строке `ui stall`.
+  String context() {
+    final now = _now();
+    return 'on ${screens.current()} (${screens.depth} route(s)), last action: ${_ago(_action, _actionAt, now)}, '
+        'last event: ${_ago(_event, _eventAt, now)}';
+  }
+
   /// Кадры от движка (пачками, не реже раза в секунду): кадр от [threshold] — зависание.
   void onFrames(List<FrameTiming> timings) {
     for (final t in timings) {

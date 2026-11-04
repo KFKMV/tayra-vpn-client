@@ -14,8 +14,8 @@ import (
 // ImpersonateNamedPipeClient нет в golang.org/x/sys/windows — вызов advapi32 напрямую.
 var procImpersonateNamedPipeClient = windows.NewLazySystemDLL("advapi32.dll").NewProc("ImpersonateNamedPipeClient")
 
-// clientIdentity — кто на другом конце канала h (ClientIdentity). Зовётся после чтения первого кадра: раньше
-// ImpersonateNamedPipeClient отказывает. Ошибка — сведения о клиенте не собрать (клиент тогда не принят).
+// clientIdentity — кто на другом конце канала h (ClientIdentity). Зовётся после чтения заголовка первого кадра (тело
+// ещё не прочитано): до любого чтения ImpersonateNamedPipeClient отказывает. Ошибка — сведения о клиенте не собрать (клиент тогда не принят).
 func clientIdentity(h windows.Handle) (ClientIdentity, error) {
 	var id ClientIdentity
 	if err := windows.GetNamedPipeClientProcessId(h, &id.PID); err != nil {

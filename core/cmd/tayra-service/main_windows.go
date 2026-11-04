@@ -4,8 +4,18 @@
 //
 //	tayra-service.exe              — запуск SCM (как служба); не из SCM — ошибка с подсказкой
 //	tayra-service.exe --console    — в терминале для отладки (журнал — и в stderr, Ctrl+C — остановка)
-//	tayra-service.exe install      — зарегистрировать службу (разработка и CI; у пользователей — установщик, W4)
-//	tayra-service.exe uninstall    — остановить и удалить службу и снять её kill switch
+//	tayra-service.exe install      — зарегистрировать службу или обновить её настройки (установка поверх) и источник
+//	                                 журнала событий «Tayra VPN»; у пользователей её вызывает установщик
+//	                                 (app/windows/installer/tayra.iss), в разработке и CI — вручную
+//	tayra-service.exe start        — запустить службу и дождаться запуска (установщик)
+//	tayra-service.exe stop         — остановить службу и дождаться остановки (установщик перед заменой файлов; VPN не
+//	                                 отключается: kill switch держит, пока службы нет)
+//	tayra-service.exe uninstall    — остановить и удалить службу, снять её kill switch и источник журнала событий
+//	tayra-service.exe remove-autostart — удалить «Tayra VPN» из HKCU\…\Run всех пользователей (программа удаления)
+//	tayra-service.exe remove-data  — удалить C:\ProgramData\Tayra (программа удаления, по выбору пользователя)
+//
+// Эти команды — для установщика и администратора (терминал «от имени администратора»): SCM, реестр профилей и папку
+// данных обычный пользователь менять не может.
 //
 // Команды администратора запущенной службе — диагностика (docs/08, «Команды администратора»): в обычной работе устройство
 // службе передаёт приложение после входа (W2), а эти команды нужны поддержке и проверке на машине. Нужен терминал «от
@@ -31,6 +41,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"golang.org/x/sys/windows/svc"
@@ -38,7 +49,8 @@ import (
 	"github.com/kfkmv/android-vpn-client/core/winsvc"
 )
 
-const usage = "usage: tayra-service [--console|install|uninstall|set-device|clear-device|connect|disconnect|status|wg-key|log]"
+const usage = "usage: tayra-service [--console|install|start|stop|uninstall|remove-autostart|remove-data|set-device|clear-device|" +
+	"connect|disconnect|status|wg-key|log]"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -72,17 +84,42 @@ func run(args []string) error {
 		if err != nil {
 			return fmt.Errorf("executable: %w", err)
 		}
-		if err := winsvc.Install(exe); err != nil {
+		created, err := winsvc.Install(exe)
+		if err != nil {
 			return err
 		}
-		fmt.Printf("service %s installed for %s\n", winsvc.ServiceName, exe)
+		how := "settings updated (installed over)"
+		if created {
+			how = "installed"
+		}
+		fmt.Printf("service %s %s for %s; event log source %q registered\n", winsvc.ServiceName, how, exe, winsvc.EventSource)
+		return nil
+	case "start":
+		if err := winsvc.Start(); err != nil {
+			return err
+		}
+		fmt.Printf("service %s is running\n", winsvc.ServiceName)
+		return nil
+	case "stop":
+		if err := winsvc.Stop(); err != nil {
+			return err
+		}
+		fmt.Printf("service %s is stopped (or not installed)\n", winsvc.ServiceName)
 		return nil
 	case "uninstall":
 		if err := winsvc.Uninstall(); err != nil {
 			return err
 		}
-		fmt.Printf("service %s removed, its kill switch removed\n", winsvc.ServiceName)
+		fmt.Printf("service %s removed, its kill switch and event log source removed\n", winsvc.ServiceName)
 		return nil
+	case "remove-autostart":
+		exe, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("executable: %w", err)
+		}
+		return winsvc.RemoveAutostart(filepath.Join(filepath.Dir(exe), winsvc.ClientImageName), func(s string) { fmt.Println(s) })
+	case "remove-data":
+		return winsvc.RemoveServiceData(func(s string) { fmt.Println(s) })
 	case "set-device":
 		fmt.Fprintln(os.Stderr, "paste the device feed url (https://…) and press Enter; it is not shown or logged:")
 		line, err := bufio.NewReader(os.Stdin).ReadString('\n')

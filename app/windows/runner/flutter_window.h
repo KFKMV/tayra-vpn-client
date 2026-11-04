@@ -7,12 +7,15 @@
 #include <memory>
 
 #include "win32_window.h"
+#include "windows_shell.h"
 
 // A window that does nothing but host a Flutter view.
 class FlutterWindow : public Win32Window {
  public:
   // Creates a new FlutterWindow hosting a Flutter view running |project|.
-  explicit FlutterWindow(const flutter::DartProject& project);
+  // start_hidden — запуск с --tray (автозапуск при входе в Windows): окно не показывается после первого кадра, только
+  // значок в трее (windows_shell.h).
+  FlutterWindow(const flutter::DartProject& project, bool start_hidden);
   virtual ~FlutterWindow();
 
  protected:
@@ -28,6 +31,11 @@ class FlutterWindow : public Win32Window {
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+
+  bool start_hidden_;
+
+  // Трей, закрытие окна в трей, уведомления, автозапуск (мост Pigeon windows_shell_api).
+  std::unique_ptr<WindowsShell> shell_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

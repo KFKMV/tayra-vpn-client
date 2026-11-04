@@ -103,7 +103,7 @@ void main() {
       'Traffic goes directly, without the VPN',
       'Connections are blocked',
       'Open VPN settings',
-      'other VPN apps will not start. Turn it off in the Android settings and turn on “Connect when the phone starts” in Tayra',
+      'Turn it off in Android settings to use another VPN app. Automatic connection after a restart is a separate option: “Connect VPN when the phone starts”.',
     ),
     (
       'ru',
@@ -111,7 +111,7 @@ void main() {
       'Трафик идёт напрямую, без VPN',
       'Соединения заблокированы',
       'Открыть настройки VPN',
-      'Пока у Tayra включена «Постоянная VPN» Android, другие VPN не запустятся. Выключите её в настройках Android и включите «Подключаться при включении телефона» в Tayra.',
+      'В Android для Tayra включена «Постоянная VPN». Чтобы использовать другое VPN-приложение, отключите её в настройках Android. Автоматическое подключение Tayra после перезагрузки настраивается отдельно: «Подключать VPN после включения телефона».',
     ),
   ]) {
     testWidgets(
@@ -194,7 +194,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         tester.widget<Text>(find.byKey(const Key('vpn-always-on-hint'))).data,
-        contains('“Connect when the phone starts” is already on in Tayra'),
+        contains(
+          'Tayra’s connect-at-startup option is already enabled separately',
+        ),
       );
     },
   );

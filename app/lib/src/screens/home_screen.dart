@@ -533,9 +533,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 if (since != null) ElapsedTime(sinceMillis: since),
                 // Windows: kill switch держит без туннеля после отказа (состояние failed, кнопка выше — «Подключить»):
                 // «Отключить» снимает блокировку — строка «Нажмите «Отключить»» ниже ведёт сюда.
-                if (!active &&
-                    !otherOwner &&
-                    status.hold?.reason == killSwitchHoldReason)
+                if (!active && !otherOwner && isKillSwitchHold(status.hold))
                   Center(
                     child: OutlinedButton(
                       key: const Key('vpn-hold-disconnect'),
@@ -797,7 +795,11 @@ String? appsLine(AppLocalizations l, NativeConfig? feed) {
 /// VPN подключается или подключён — null: блокируемых тогда отклоняет туннель.
 (String, bool)? blockingLine(AppLocalizations l, VpnStatus status) {
   // Windows: kill switch службы держит без туннеля (VPN упал после подключения или служба перезапустилась) — интернет
-  // закрыт до подключения или «Отключить» (docs/08, «Kill switch»). На Android такой причины удержания нет.
+  // закрыт до подключения или «Отключить» (docs/08, «Kill switch»); с включения компьютера — своя строка: служба
+  // пробует снова (docs/08, «Подключение при включении компьютера»). На Android такой причины удержания нет.
+  if (status.hold?.reason == killSwitchBootHoldReason) {
+    return (l.homeKillSwitchBootHolding, true);
+  }
   if (status.hold?.reason == killSwitchHoldReason) {
     return (l.homeKillSwitchHolding, true);
   }

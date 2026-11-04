@@ -29,12 +29,13 @@ type methodDeps struct {
 	logs    ServiceLog
 	store   service.Store
 	feeds   StartFeedKeys
+	updates *Updater
 	log     engine.Logger
 }
 
 // registerMethods — команды канала (contract/ipc): connect, disconnect, device.set, device.clear, wg.key (W1),
-// device.id, feed.state, feed.refresh, log.read, log.retention, feed.start (W2). Кто может их вызывать — Owner (Server
-// проверяет до обработчика).
+// device.id, feed.state, feed.refresh, log.read, log.retention, feed.start (W2), boot.connect (W3), update.check,
+// update.install, update.cancel, update.state (W4). Кто может их вызывать — Owner (Server проверяет до обработчика).
 func registerMethods(srv *Server, d methodDeps) {
 	ok := struct{}{}
 	m := d.machine
@@ -152,4 +153,36 @@ func registerMethods(srv *Server, d methodDeps) {
 		}
 		return adoptStartFeed(m, d.feeds, p, time.Now(), d.log)
 	})
+	srv.Handle(MethodBootConnect, func(_ context.Context, raw json.RawMessage) (any, error) {
+		var p BootConnectParams
+		if err := strictDecode(raw, &p); err != nil {
+			return nil, errorf(CodeFrameInvalid, "boot.connect params: %v", err)
+		}
+		return setBootConnect(d.store, p, d.log)
+	})
+	registerUpdateMethods(srv, d.updates)
+}
+
+// registerUpdateMethods — обновление (update.go): канал — из настройки интерфейса, выпуск — только тот, что показала
+// проверка; адресов и путей по каналу нет.
+func registerUpdateMethods(srv *Server, u *Updater) {
+	srv.Handle(MethodUpdateCheck, func(_ context.Context, raw json.RawMessage) (any, error) {
+		var p UpdateCheckParams
+		if err := strictDecode(raw, &p); err != nil {
+			return nil, errorf(CodeFrameInvalid, "update.check params: %v", err)
+		}
+		return u.Check(p.Channel)
+	})
+	srv.Handle(MethodUpdateInstall, func(_ context.Context, raw json.RawMessage) (any, error) {
+		var p UpdateInstallParams
+		if err := strictDecode(raw, &p); err != nil {
+			return nil, errorf(CodeFrameInvalid, "update.install params: %v", err)
+		}
+		return u.Install(p.Channel, p.VersionCode)
+	})
+	srv.Handle(MethodUpdateCancel, func(context.Context, json.RawMessage) (any, error) {
+		u.Cancel()
+		return u.State(), nil
+	})
+	srv.Handle(MethodUpdateState, func(context.Context, json.RawMessage) (any, error) { return u.State(), nil })
 }

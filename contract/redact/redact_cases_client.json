@@ -1,0 +1,83 @@
+{
+  "description": "Примеры очистки журнала клиента — дополнение к redact_cases.json (копии примеров панели): стек службы Windows и сбоя службы Android, пути и имена файлов Windows, следствия общей политики для журнала ядра. input — строка журнала; expected — итог выгрузки (app/lib/src/support/redact.dart, виды панели), counts — её замены по видам; expected_core — итог ядра и службы Android (core/redact, Redact.kt). Описание — README.md рядом.",
+  "cases": [
+    {
+      "name": "service panic: go stack with -trimpath positions",
+      "input": "panic in the service control loop: lookup edge.example.CoM: no such host\ngoroutine 7 [running]:\nruntime/debug.Stack()\n\truntime/debug/stack.go:26 +0x5e\ngithub.com/kfkmv/android-vpn-client/core/winsvc.(*server).serve.func1()\n\tgithub.com/kfkmv/android-vpn-client/core/winsvc/session.go:381 +0x1a5\ncreated by github.com/kfkmv/android-vpn-client/core/winsvc.(*server).accept in goroutine 1",
+      "expected": "panic in the service control loop: lookup [host]: no such host\ngoroutine 7 [running]:\nruntime/debug.Stack()\n\truntime/debug/stack.go:26 +0x5e\ngithub.com/kfkmv/android-vpn-client/core/winsvc.(*server).serve.func1()\n\t[host]/kfkmv/android-vpn-client/core/winsvc/session.go:381 +0x1a5\ncreated by github.com/kfkmv/android-vpn-client/core/winsvc.(*server).accept in goroutine 1",
+      "counts": {
+        "host": 2
+      },
+      "expected_core": "panic in the service control loop: lookup [host]: no such host\ngoroutine 7 [running]:\nruntime/debug.Stack()\n\truntime/debug/stack.go:26 +0x5e\ngithub.com/kfkmv/android-vpn-client/core/winsvc.(*server).serve.func1()\n\t[host]/kfkmv/android-vpn-client/core/winsvc/session.go:381 +0x1a5\ncreated by github.com/kfkmv/android-vpn-client/core/winsvc.(*server).accept in goroutine 1"
+    },
+    {
+      "name": "android crash handler: java stack with a host in the message",
+      "input": "uncaught exception in thread main: java.lang.IllegalStateException: feed edge.example.CoM failed\n\tat com.tayravpn.app.vpn.FeedFetcher.fetch(FeedFetcher.kt:237)\n\tat android.os.Handler.dispatchMessage(Handler.java:106)\nCaused by: java.net.UnknownHostException: Unable to resolve host \"Edge.Example.com\": No address associated with hostname\n\t... 12 more",
+      "expected": "uncaught exception in thread main: java.lang.IllegalStateException: feed [host] failed\n\tat com.tayravpn.app.vpn.FeedFetcher.fetch(FeedFetcher.kt:237)\n\tat android.os.Handler.dispatchMessage(Handler.java:106)\nCaused by: java.net.UnknownHostException: Unable to resolve host \"[host]\": No address associated with hostname\n\t... 12 more",
+      "counts": {
+        "host": 2
+      },
+      "expected_core": "uncaught exception in thread main: java.lang.IllegalStateException: feed [host] failed\n\tat com.tayravpn.app.vpn.FeedFetcher.fetch(FeedFetcher.kt:237)\n\tat android.os.Handler.dispatchMessage(Handler.java:106)\nCaused by: java.net.UnknownHostException: Unable to resolve host \"[host]\": No address associated with hostname\n\t... 12 more"
+    },
+    {
+      "name": "windows path with an underscore file name",
+      "input": "open C:\\ProgramData\\Tayra\\state\\feed_source.bin: access denied",
+      "expected": "open C:\\ProgramData\\Tayra\\state\\feed_source.bin: access denied",
+      "counts": {},
+      "expected_core": "open C:\\ProgramData\\Tayra\\state\\feed_source.bin: access denied"
+    },
+    {
+      "name": "unc path is an address",
+      "input": "open \\\\edge.example.com\\share failed",
+      "expected": "open \\\\[host]\\share failed",
+      "counts": {
+        "host": 1
+      },
+      "expected_core": "open \\\\[host]\\share failed"
+    },
+    {
+      "name": "go type outside an error name is redacted",
+      "input": "xray: *proxyman.InboundConfig is not registered",
+      "expected": "xray: *[host] is not registered",
+      "counts": {
+        "host": 1
+      },
+      "expected_core": "xray: *[host] is not registered"
+    },
+    {
+      "name": "go call in the middle of a line is redacted",
+      "input": "failed in conf.Build(): bad field",
+      "expected": "failed in [host](): bad field",
+      "counts": {
+        "host": 1
+      },
+      "expected_core": "failed in [host](): bad field"
+    },
+    {
+      "name": "windows file names without a listed extension are redacted",
+      "input": "start tayra-service.exe and Tayra.exe; wintun.dll; service.log",
+      "expected": "start [host] and [host]; [host]; service.log",
+      "counts": {
+        "host": 3
+      },
+      "expected_core": "start [host] and [host]; [host]; service.log"
+    },
+    {
+      "name": "uuid and key",
+      "input": "uuid 11111111-2222-3333-4444-555555555555 key BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+      "expected": "uuid [uuid] key [key]",
+      "counts": {
+        "uuid": 1,
+        "key": 1
+      },
+      "expected_core": "uuid [uuid] key [secret]"
+    },
+    {
+      "name": "android app data path is not a secret",
+      "input": "open /data/user/0/com.tayravpn.app/no_backup/vpn/service.log: permission denied",
+      "expected": "open /data/user/0/com.tayravpn.app/no_backup/vpn/service.log: permission denied",
+      "counts": {},
+      "expected_core": "open /data/user/0/com.tayravpn.app/no_backup/vpn/service.log: permission denied"
+    }
+  ]
+}

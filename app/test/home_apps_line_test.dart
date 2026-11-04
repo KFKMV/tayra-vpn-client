@@ -147,7 +147,7 @@ void main() {
       final held = vpnStatus(k)
         ..hold = VpnHold(reason: killSwitchHoldReason, mode: 'blocked');
       expect(blockingLine(ru, held), (
-        'Интернет закрыт, пока VPN не подключится снова. Нажмите «Отключить», чтобы снять блокировку.',
+        'Интернет заблокирован до восстановления VPN. Нажмите «Отключить», чтобы разрешить подключение без VPN.',
         true,
       ));
     }

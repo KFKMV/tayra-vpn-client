@@ -16,44 +16,158 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
-// Install — зарегистрировать службу TayraVpn для exe (разработка и проверка в CI; у пользователей это делает
-// установщик, W4): LocalSystem, автозапуск, SERVICE_SID_TYPE_UNRESTRICTED (свой SID NT SERVICE\TayraVpn — им выдан
-// доступ к папке данных), RequiredPrivileges, восстановление RecoveryDelays. Путь — только внутри Program Files (туда
-// обычный пользователь не пишет), в SCM — в кавычках (mgr.CreateService берёт путь с пробелами в кавычки). Сбой
-// после создания — служба удаляется, ошибка — обе причины.
-func Install(exe string) error {
+// Install — зарегистрировать службу TayraVpn для exe (установщик — app/windows/installer/tayra.iss, команда
+// install; разработка и CI): LocalSystem, автозапуск, SERVICE_SID_TYPE_UNRESTRICTED (свой SID NT SERVICE\TayraVpn — им
+// выдан доступ к папке данных), RequiredPrivileges, зависимости, восстановление RecoveryDelays; затем источник журнала
+// событий EventSource. Путь — только внутри Program Files (туда обычный пользователь не пишет), в SCM — в кавычках
+// (mgr.CreateService берёт путь с пробелами в кавычки).
+//
+// Служба уже есть (установка поверх, обновление) — её настройки пишутся заново теми же значениями (UpdateConfig и
+// configure), служба не удаляется: её данные, устройство и владелец в ProgramData\Tayra остаются. Ответ — создана ли
+// служба. Сбой после создания новой службы — она удаляется, ошибка — обе причины.
+func Install(exe string) (created bool, err error) {
 	pf, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
 	if err != nil {
-		return fmt.Errorf("Program Files folder: %w", err)
+		return false, fmt.Errorf("Program Files folder: %w", err)
 	}
 	if !underDir(exe, pf) {
-		return fmt.Errorf("service executable %s is not inside %s: refused (a user could replace it)", exe, pf)
+		return false, fmt.Errorf("service executable %s is not inside %s: refused (a user could replace it)", exe, pf)
 	}
-	return install(exe)
+	if created, err = install(exe); err != nil {
+		return created, err
+	}
+	if err := RegisterEventSource(); err != nil {
+		return created, fmt.Errorf("service %s installed, the event log source is not: %w", ServiceName, err)
+	}
+	return created, nil
 }
 
-func install(exe string) error {
+// serviceConfig — настройки службы в SCM для exe (те же при создании и при установке поверх).
+func serviceConfig(exe string) mgr.Config {
+	return mgr.Config{
+		ServiceType:      windows.SERVICE_WIN32_OWN_PROCESS,
+		DisplayName:      ServiceDisplayName,
+		Description:      ServiceDescription,
+		StartType:        mgr.StartAutomatic,
+		ErrorControl:     mgr.ErrorNormal,
+		Dependencies:     ServiceDependencies,
+		SidType:          windows.SERVICE_SID_TYPE_UNRESTRICTED,
+		BinaryPathName:   `"` + exe + `"`,
+		ServiceStartName: "LocalSystem",
+	}
+}
+
+func install(exe string) (bool, error) {
+	m, err := mgr.Connect()
+	if err != nil {
+		return false, fmt.Errorf("connect to the service manager: %w", err)
+	}
+	defer m.Disconnect() //nolint:errcheck // соединение с SCM только закрывается; ошибка закрытия ничего не меняет
+	if s, err := m.OpenService(ServiceName); err == nil {
+		defer s.Close() //nolint:errcheck // дескриптор службы только закрывается; ошибка закрытия ничего не меняет
+		if err := s.UpdateConfig(serviceConfig(exe)); err != nil {
+			return false, fmt.Errorf("update service %s: %w", ServiceName, err)
+		}
+		return false, configure(s)
+	}
+	cfg := serviceConfig(exe)
+	cfg.BinaryPathName, cfg.ServiceStartName = "", ""
+	s, err := m.CreateService(ServiceName, exe, cfg)
+	if err != nil {
+		return false, fmt.Errorf("create service %s: %w", ServiceName, err)
+	}
+	defer s.Close() //nolint:errcheck // дескриптор службы только закрывается; ошибка закрытия ничего не меняет
+	if err := configure(s); err != nil {
+		return true, errors.Join(err, s.Delete())
+	}
+	return true, nil
+}
+
+// Start — запустить службу TayraVpn и дождаться Running (до StopTimeout); уже работает — ничего (установщик).
+func Start() error {
 	m, err := mgr.Connect()
 	if err != nil {
 		return fmt.Errorf("connect to the service manager: %w", err)
 	}
-	defer m.Disconnect() //nolint:errcheck // соединение с SCM только закрывается; ошибка закрытия ничего не меняет
-	s, err := m.CreateService(ServiceName, exe, mgr.Config{
-		DisplayName:  ServiceDisplayName,
-		Description:  ServiceDescription,
-		StartType:    mgr.StartAutomatic,
-		ErrorControl: mgr.ErrorNormal,
-		Dependencies: ServiceDependencies,
-		SidType:      windows.SERVICE_SID_TYPE_UNRESTRICTED,
-	})
+	defer m.Disconnect() //nolint:errcheck // см. install
+	s, err := m.OpenService(ServiceName)
 	if err != nil {
-		return fmt.Errorf("create service %s: %w", ServiceName, err)
+		return fmt.Errorf("open service %s: %w", ServiceName, err)
 	}
-	defer s.Close() //nolint:errcheck // дескриптор службы только закрывается; ошибка закрытия ничего не меняет
-	if err := configure(s); err != nil {
-		return errors.Join(err, s.Delete())
+	defer s.Close() //nolint:errcheck // см. install
+	st, err := s.Query()
+	if err != nil {
+		return fmt.Errorf("query service %s: %w", ServiceName, err)
 	}
-	return nil
+	if st.State != svc.Running {
+		if err := s.Start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+			return fmt.Errorf("start service %s: %w", ServiceName, err)
+		}
+	}
+	return waitState(s, svc.Running)
+}
+
+// Stop — остановить службу TayraVpn и дождаться Stopped (до StopTimeout); её нет или она остановлена — ничего
+// (установщик перед заменой файлов). VPN не отключается: kill switch держит, пока службы нет (docs/08, «Kill switch»).
+func Stop() error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("connect to the service manager: %w", err)
+	}
+	defer m.Disconnect() //nolint:errcheck // см. install
+	s, err := m.OpenService(ServiceName)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open service %s: %w", ServiceName, err)
+	}
+	defer s.Close() //nolint:errcheck // см. install
+	return stopService(s)
+}
+
+// StopTimeout — сколько ждать остановки или запуска службы (Stop, Start, Uninstall): служба снимает туннель и закрывает
+// каналы за секунды; дольше — ошибка с состоянием.
+const StopTimeout = 30 * time.Second
+
+func stopService(s *mgr.Service) error {
+	st, err := s.Query()
+	if err != nil {
+		return fmt.Errorf("query service %s: %w", ServiceName, err)
+	}
+	if st.State == svc.Stopped {
+		return nil
+	}
+	if st.State != svc.StopPending {
+		if _, err := s.Control(svc.Stop); err != nil && !errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
+			return fmt.Errorf("stop service %s: %w", ServiceName, err)
+		}
+	}
+	return waitState(s, svc.Stopped)
+}
+
+func waitState(s *mgr.Service, want svc.State) error {
+	begin := time.Now()
+	deadline := begin.Add(StopTimeout)
+	for {
+		st, err := s.Query()
+		if err != nil {
+			return fmt.Errorf("query service %s: %w", ServiceName, err)
+		}
+		if st.State == want {
+			return nil
+		}
+		// Запуск: служба снова «остановлена» через 2 с после команды — она не стартовала (папка данных, каналы), ждать
+		// дальше нечего; причина — в коде выхода и журналах.
+		if want == svc.Running && st.State == svc.Stopped && time.Since(begin) > 2*time.Second {
+			return fmt.Errorf("service %s stopped instead of starting (exit code %d, service code %d): see the event log and "+
+				"service.log", ServiceName, st.Win32ExitCode, st.ServiceSpecificExitCode)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("service %s did not reach state %d in %s (state %d)", ServiceName, want, StopTimeout, st.State)
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
 }
 
 func configure(s *mgr.Service) error {
@@ -125,8 +239,10 @@ func multiSZ(ss []string) ([]uint16, error) {
 	return append(out, 0), nil
 }
 
-// Uninstall — остановить (до 20 с) и удалить службу TayraVpn, затем снять её kill switch. Папку данных не трогает: её
-// убирает установщик (W4).
+// Uninstall — остановить (до StopTimeout) и удалить службу TayraVpn, снять её kill switch (WFP: без службы его некому
+// снять, и интернет остался бы закрытым до перезагрузки) и удалить источник журнала событий. Службы уже нет — kill
+// switch и источник всё равно снимаются (повтор удаления после сбоя). Папку данных не трогает — remove-data
+// (RemoveServiceData), её вызывает программа удаления по выбору пользователя.
 func Uninstall() error {
 	m, err := mgr.Connect()
 	if err != nil {
@@ -134,36 +250,24 @@ func Uninstall() error {
 	}
 	defer m.Disconnect() //nolint:errcheck // см. install
 	s, err := m.OpenService(ServiceName)
-	if err != nil {
+	switch {
+	case errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST):
+	case err != nil:
 		return fmt.Errorf("open service %s: %w", ServiceName, err)
-	}
-	defer s.Close() //nolint:errcheck // см. install
-	st, err := s.Query()
-	if err != nil {
-		return fmt.Errorf("query service %s: %w", ServiceName, err)
-	}
-	if st.State != svc.Stopped {
-		if _, err := s.Control(svc.Stop); err != nil {
-			return fmt.Errorf("stop service %s: %w", ServiceName, err)
+	default:
+		defer s.Close() //nolint:errcheck // см. install
+		if err := stopService(s); err != nil {
+			return err
 		}
-		deadline := time.Now().Add(20 * time.Second)
-		for st.State != svc.Stopped {
-			if time.Now().After(deadline) {
-				return fmt.Errorf("service %s did not stop in 20 s (state %d)", ServiceName, st.State)
-			}
-			time.Sleep(300 * time.Millisecond)
-			if st, err = s.Query(); err != nil {
-				return fmt.Errorf("query service %s: %w", ServiceName, err)
-			}
+		if err := s.Delete(); err != nil {
+			return fmt.Errorf("delete service %s: %w", ServiceName, err)
 		}
 	}
-	if err := s.Delete(); err != nil {
-		return fmt.Errorf("delete service %s: %w", ServiceName, err)
-	}
-	// Kill switch службы (WFP, сессия нединамическая) — снимается явно: без службы его некому снять, и интернет остался
-	// бы закрытым до перезагрузки.
 	if err := RemoveKillSwitch(); err != nil {
 		return fmt.Errorf("service %s deleted, but its kill switch is not removed (wfp): %w", ServiceName, err)
+	}
+	if _, err := RemoveEventSource(); err != nil {
+		return fmt.Errorf("service %s deleted and its kill switch removed, the event log source is not: %w", ServiceName, err)
 	}
 	return nil
 }

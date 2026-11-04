@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show File;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -173,12 +174,29 @@ class _SupportScreenState extends State<SupportScreen> {
     if (mounted) setState(() => _busy = false);
   }
 
+  /// Android — окно «Поделиться»; Windows — файл в «Загрузки» и сообщение с кнопкой «Открыть папку».
   Future<void> _share() async {
-    await runAction(
+    final l = AppLocalizations.of(context);
+    final messenger = ScaffoldMessenger.of(context);
+    final name = 'tayra-log-$appVersionCode.txt';
+    final path = await runAction(
       context,
-      () async => s.platform.shareTextFile(
-        'tayra-log-$appVersionCode.txt',
-        (await _log()).text,
+      () async => s.platform.shareTextFile(name, (await _log()).text),
+    );
+    if (path == null) return;
+    final folder = File(path).parent.uri;
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(l.supportLogSaved(name)),
+        duration: const Duration(seconds: 8),
+        action: SnackBarAction(
+          label: l.supportLogOpenFolder,
+          onPressed: () => unawaited(
+            s.platform.openExternal(folder).catchError((Object e) {
+              s.log.warn('downloads folder is not opened: $e');
+            }),
+          ),
+        ),
       ),
     );
   }
@@ -255,7 +273,12 @@ class _SupportScreenState extends State<SupportScreen> {
           OutlinedButton(
             key: const Key('share-log'),
             onPressed: _share,
-            child: Text(l.supportShareLog),
+            // Windows сохраняет файл, а не открывает «Поделиться» (PlatformBridge.shareTextFile).
+            child: Text(
+              s.platform.features.desktopShell
+                  ? l.supportSaveLog
+                  : l.supportShareLog,
+            ),
           ),
           const Divider(height: 32),
           ..._retention(l),

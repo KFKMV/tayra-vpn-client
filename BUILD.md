@@ -77,7 +77,23 @@ cd core && go build -tags with_gvisor,with_quic,with_utls,badlinkname,tfogo_chec
 
 Optional for the service: `-X github.com/kfkmv/android-vpn-client/core/winsvc.StartFeedPubKeys=<public keys>` inside
 `-ldflags` — the public Ed25519 keys of the start feed of the bot sign-in package (base64 of 32 bytes, comma-separated).
-Without it the service does not take the start feed (`start_feed_off`).
+Without it the service does not take the start feed (`start_feed_off`). Also optional: `…/winsvc.ReleaseListPubKeys=<keys>`
+(public Ed25519 keys of the signed version list `windows/versions.json`; without them the service does not check for
+updates, `update_off`), `…/winsvc.ReleaseMirrorURL=<https address>` (a copy of the download server for updates) and
+`…/winsvc.SigningMode=signed` only for a build whose `Tayra.exe` and `tayra-service.exe` are Authenticode-signed (the
+service then requires the same publisher from the interface and from update installers; default `unsigned`).
+
+Installer (Inno Setup 6.4.3, a single `.exe`): after the two builds above, on Windows
+
+```sh
+ISCC.exe /DAppVersion=<X.Y.Z> /DAppBuild=<N> /DSourceDir=<…\app\build\windows\x64\runner\Release> \
+  /DIconFile=<…\app\windows\runner\resources\app_icon.ico> /DOutputDir=<folder> /DOutputName=tayra-setup-<X.Y.Z>-<N>-unsigned \
+  /DSigned=0 app\windows\installer\tayra.iss
+```
+
+It installs into `C:\Program Files\Tayra`, registers and starts the service (`tayra-service.exe install`, `start`); the
+uninstaller removes the service with its firewall filters, the autostart entries of all users and, if chosen, the data in
+`C:\ProgramData\Tayra`. Silent: `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`; uninstall `/KEEPDATA` keeps the data.
 
 ### Tests
 
@@ -100,6 +116,7 @@ cd app && flutter pub get && flutter test
 | Other Go modules, Go itself | GPL-3.0, LGPL-3.0 with the static linking exception, MPL-2.0, Apache-2.0, BSD, MIT, Unlicense — texts in `app/assets/licenses/go/`, list in `app/assets/licenses/index.json` | `core/go.mod`, `core/go.sum` |
 | Flutter, Dart and Flutter packages (url_launcher, shared_preferences, flutter_secure_storage, share_plus, http, crypto, cryptography, ffi, intl and their dependencies) | BSD-3-Clause, Apache-2.0, MIT — as each package states | `app/pubspec.yaml`, `app/pubspec.lock` |
 | androidx.browser, kotlinx-coroutines-android and other AndroidX/Kotlin libraries | Apache-2.0 | `app/android/app/build.gradle.kts` |
+| Inno Setup 6.4.3 — only the Windows installer `tayra-setup-….exe` (its setup engine), not the app | Inno Setup License (permissive, keeps the copyright notice of Jordan Russell) | `app/windows/installer/tayra.iss` |
 
 The app shows all of these licenses in Settings → Licenses.
 
@@ -175,7 +192,23 @@ cd core && go build -tags with_gvisor,with_quic,with_utls,badlinkname,tfogo_chec
 
 Для службы по желанию: `-X github.com/kfkmv/android-vpn-client/core/winsvc.StartFeedPubKeys=<открытые ключи>` внутри
 `-ldflags` — открытые ключи Ed25519 стартовой ленты упаковки входа через бота (base64 32 байт через запятую). Без них
-служба стартовую ленту не принимает (`start_feed_off`).
+служба стартовую ленту не принимает (`start_feed_off`). Также по желанию: `…/winsvc.ReleaseListPubKeys=<ключи>` (открытые
+ключи Ed25519 подписанного списка версий `windows/versions.json`; без них служба обновления не проверяет, `update_off`),
+`…/winsvc.ReleaseMirrorURL=<адрес https>` (копия сервера загрузок для обновлений) и `…/winsvc.SigningMode=signed` —
+только для сборки с подписью Authenticode у `Tayra.exe` и `tayra-service.exe` (служба тогда требует того же издателя от
+интерфейса и от установщиков обновлений; по умолчанию `unsigned`).
+
+Установщик (Inno Setup 6.4.3, один `.exe`): после двух сборок выше, на Windows
+
+```sh
+ISCC.exe /DAppVersion=<X.Y.Z> /DAppBuild=<N> /DSourceDir=<…\app\build\windows\x64\runner\Release> \
+  /DIconFile=<…\app\windows\runner\resources\app_icon.ico> /DOutputDir=<папка> /DOutputName=tayra-setup-<X.Y.Z>-<N>-unsigned \
+  /DSigned=0 app\windows\installer\tayra.iss
+```
+
+Он ставит программу в `C:\Program Files\Tayra`, регистрирует и запускает службу (`tayra-service.exe install`, `start`);
+удаление снимает службу с её фильтрами брандмауэра, записи автозапуска всех пользователей и, по выбору, данные в
+`C:\ProgramData\Tayra`. Тихо: `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`; удаление с `/KEEPDATA` данные оставляет.
 
 ### Тесты
 
@@ -199,5 +232,6 @@ root).
 | Остальные модули Go и сам Go | GPL-3.0, LGPL-3.0 с исключением для статической компоновки, MPL-2.0, Apache-2.0, BSD, MIT, Unlicense — тексты в `app/assets/licenses/go/`, список в `app/assets/licenses/index.json` | `core/go.mod`, `core/go.sum` |
 | Flutter, Dart и пакеты Flutter (url_launcher, shared_preferences, flutter_secure_storage, share_plus, http, crypto, cryptography, ffi, intl и их зависимости) | BSD-3-Clause, Apache-2.0, MIT — как указано в каждом пакете | `app/pubspec.yaml`, `app/pubspec.lock` |
 | androidx.browser, kotlinx-coroutines-android и другие библиотеки AndroidX и Kotlin | Apache-2.0 | `app/android/app/build.gradle.kts` |
+| Inno Setup 6.4.3 — только установщик Windows `tayra-setup-….exe` (его движок установки), не приложение | Inno Setup License (разрешительная, сохраняет уведомление об авторских правах Jordan Russell) | `app/windows/installer/tayra.iss` |
 
 Все эти лицензии приложение показывает в «Настройки» → «Лицензии».

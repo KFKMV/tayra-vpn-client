@@ -1,6 +1,9 @@
 package redact
 
 import (
+	"bytes"
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 )
@@ -28,20 +31,60 @@ func TestLine(t *testing.T) {
 	}
 }
 
-// TestLineKeepsGoTypeNames — имена типов и функций Go и protobuf остаются: без них причина ошибки движка теряется
-// («*proxyman.InboundConfig is not registered» превращалась в «[host] is not registered»). Имена хостов — меткой.
-func TestLineKeepsGoTypeNames(t *testing.T) {
-	for in, want := range map[string]string{
-		"xray: *proxyman.InboundConfig is not registered": "xray: *proxyman.InboundConfig is not registered",
-		"failed in conf.Build(): bad field":               "failed in conf.Build(): bad field",
-		"type xray.app.proxyman.InboundConfig unknown":    "type xray.app.proxyman.InboundConfig unknown",
-		"serial.TypedMessage of de.example.net":           "serial.TypedMessage of [host]",
-		"dial Node.Example.Com and node.example.COM":      "dial [host] and [host]",
-	} {
-		if got := Line(in); got != want {
-			t.Errorf("Line(%q) = %q, want %q", in, got, want)
+// TestLineCases — общие примеры очистки (contract/redact/): redact_cases.json — копия примеров панели (VPN-system
+// internal/clientreports/testdata/redact_cases.json, источник — панель), redact_cases_client.json — примеры клиента
+// (стек Go сборки с -trimpath, пути Windows). Те же файлы читают redact_test.dart и RedactTest.kt. Метки у панели и
+// выгрузки — виды панели ([ipv4], [ipv6], [key]); у ядра — [ip] и [secret]: ожидаемое панели сравнивается после
+// coreMarks, у примеров клиента — своё поле expected_core.
+func TestLineCases(t *testing.T) {
+	for _, c := range readCases(t, "redact_cases.json") {
+		if got, want := Line(c.Input), coreMarks(c.Expected); got != want {
+			t.Errorf("panel case %q: Line(%q) = %q, want %q", c.Name, c.Input, got, want)
 		}
 	}
+	for _, c := range readCases(t, "redact_cases_client.json") {
+		if got := Line(c.Input); got != c.ExpectedCore {
+			t.Errorf("client case %q: Line(%q) = %q, want %q", c.Name, c.Input, got, c.ExpectedCore)
+		}
+	}
+}
+
+type redactCase struct {
+	Name     string `json:"name"`
+	Input    string `json:"input"`
+	Expected string `json:"expected"`
+	// ExpectedCore — итог ядра (только примеры клиента); Counts — замены выгрузки по видам (сверяет тест Dart).
+	ExpectedCore string         `json:"expected_core"`
+	Counts       map[string]int `json:"counts"`
+}
+
+// readCases — примеры из contract/redact/<name>; незнакомое поле — ошибка (опечатка не становится пропущенной
+// проверкой).
+func readCases(t *testing.T, name string) []redactCase {
+	t.Helper()
+	b, err := os.ReadFile("../../contract/redact/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Description string       `json:"description"`
+		Cases       []redactCase `json:"cases"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&file); err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	if len(file.Cases) == 0 {
+		t.Fatalf("%s: no cases", name)
+	}
+	return file.Cases
+}
+
+// coreMarks — ожидаемое панели в метках ядра: адрес IPv6 ядро заменяет вместе со скобками («[2001:db8::1]:443» —
+// «[ip]:443»), IPv4 и IPv6 — одной меткой [ip], ключи — [secret].
+func coreMarks(s string) string {
+	return strings.NewReplacer("[[ipv6]]", "[ip]", "[ipv6]", "[ip]", "[ipv4]", "[ip]", "[key]", "[secret]").Replace(s)
 }
 
 // TestLineIPv6 — адрес IPv6 заменяется целиком, со скобками, в любой сокращённой форме; порт остаётся, как у IPv4.

@@ -350,7 +350,8 @@ class ServiceLog(
 
     /**
      * Перехват необработанных исключений процесса :vpn: место и стек — в файл, затем — прежний обработчик (система
-     * завершает процесс как обычно, сбой не скрывается).
+     * завершает процесс как обычно, сбой не скрывается). Стек — через [Redact.line]: в тексте исключения бывает адрес
+     * («Unable to resolve host "…"»), а кадры стека и имена классов исключений очистка оставляет.
      */
     fun installCrashHandler() {
         synchronized(this) {
@@ -359,7 +360,11 @@ class ServiceLog(
         }
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
-            writeNow("error", "TayraCrash", "uncaught exception in thread ${t.name}: ${Log.getStackTraceString(e)}")
+            writeNow(
+                "error",
+                "TayraCrash",
+                "uncaught exception in thread ${t.name}: ${Redact.line(Log.getStackTraceString(e))}",
+            )
             previous?.uncaughtException(t, e)
         }
     }

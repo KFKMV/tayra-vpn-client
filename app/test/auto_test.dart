@@ -361,10 +361,10 @@ void main() {
       await tester.tap(find.byKey(const Key('open-switch-log')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('switch-log-empty')), findsOneWidget);
-      // «Не хранить» (по умолчанию): журнал службы только в памяти — так и написано.
+      // «Только в памяти» (по умолчанию): журнал службы только в памяти — так и написано.
       expect(
         find.text(
-          'The log is not kept: only the switches since the VPN service last started are shown. To see earlier ones, choose a period in “Keep the log” in the settings.',
+          'The log is not kept: only the switches since the VPN service last started are shown. To see earlier ones, choose a period in “Log retention” in the settings.',
         ),
         findsOneWidget,
       );
@@ -428,7 +428,7 @@ void main() {
       expect(log, contains('--- vpn service switches (3) ---'));
       // Журнал службы и ядра — тоже, очищенный по шаблонам.
       expect(log, contains('--- vpn service and core log (1 lines) ---'));
-      // Журнал службы — со сроком хранения из настройки (по умолчанию «Не хранить», 0: служба отдаёт его из памяти).
+      // Журнал службы — со сроком хранения из настройки (по умолчанию «Только в памяти», 0: служба отдаёт его из памяти).
       expect(h.bridge.serviceLogRetention, [0]);
       expect(log, contains('WARN TayraCore: dial'));
       expect(log, isNot(contains('203.0.113.9')));
@@ -457,18 +457,18 @@ void main() {
     (
       'en',
       {
-        'feed': 'Connecting: getting the connection settings…',
-        'network': 'Connecting: waiting for the network…',
-        'servers': 'Connecting: looking up the servers…',
+        'feed': 'Getting the connection configuration…',
+        'network': 'Waiting for a network connection…',
+        'servers': 'Resolving server addresses…',
         'later': 'Connecting…',
       },
     ),
     (
       'ru',
       {
-        'feed': 'Подключаемся: получаем параметры подключения…',
-        'network': 'Подключаемся: ждём сеть…',
-        'servers': 'Подключаемся: ищем адреса серверов…',
+        'feed': 'Получаем настройки подключения…',
+        'network': 'Ждём подключения к сети…',
+        'servers': 'Определяем адреса серверов…',
         'later': 'Подключаемся…',
       },
     ),

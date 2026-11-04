@@ -17,7 +17,6 @@ import (
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
-	"golang.org/x/sys/windows/svc/eventlog"
 
 	"github.com/kfkmv/android-vpn-client/core/engine"
 	"github.com/kfkmv/android-vpn-client/core/redact"
@@ -27,7 +26,7 @@ import (
 )
 
 // Коды выхода службы для SCM (service-specific): причина — в журнале службы и в журнале событий Windows «Приложение»
-// (источник TayraVpn), если до журнала службы дело не дошло.
+// (источник EventSource, «Tayra VPN»).
 const (
 	ExitStartFailed = 1
 	ExitPanic       = 2
@@ -55,14 +54,17 @@ func ConsoleDataDir() (string, error) {
 // running — запущенная служба: журнал, автомат VPN, туннель с kill switch, сервер протокола и каналы.
 type running struct {
 	log     *FileLog
+	events  EventLog
 	pipes   *Pipes
 	machine *service.Machine
+	updates *Updater
 	run     *runner
 	stopNet func()
 }
 
-// start — папка данных с ACL, журнал (значения по умолчанию — первыми строками), монитор сети, kill switch, автомат VPN,
-// сервер протокола, каналы; затем сверка kill switch от прошлого запуска (service.Machine.Restore).
+// start — папка данных с ACL, журнал (значения по умолчанию — первыми строками), kill switch (WFP; при подключении после
+// включения компьютера — сразу «держать»), автомат VPN, монитор сети, сервер протокола, каналы; затем сверка kill switch
+// от прошлого запуска или подключение при включении компьютера (service.Machine.Restore).
 func start(cfg Config, sddl string, echo io.Writer) (*running, error) {
 	if err := EnsureDataDir(cfg.DataDir, sddl, "state", "log", "cache"); err != nil {
 		return nil, err
@@ -73,9 +75,22 @@ func start(cfg Config, sddl string, echo io.Writer) (*running, error) {
 	if err != nil {
 		return nil, err
 	}
+	events := EventLog{Sink: winEventSink{}, Log: l}
 	vcfg := service.Defaults()
 	for _, line := range append(cfg.LogLines(), vcfg.LogLines()...) {
 		l.Log(engine.LevelInfo, line)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("executable: %w", err), l.Close())
+	}
+	// Режим подписи (signing.go): явный переключатель сборки; в подписанной — своя подпись проверяется сразу.
+	signing := NewSigning(SigningMode, exe, VerifyAuthenticode)
+	if signing.OwnErr != nil {
+		l.Log(engine.LevelError, signing.LogLine()+": "+redact.Line(signing.OwnErr.Error()))
+		events.Error(EventSignatureError, "Tayra VPN service: "+signing.OwnErr.Error())
+	} else {
+		l.Log(engine.LevelInfo, signing.LogLine())
 	}
 	// Ключи подписи стартовой ленты — из сборки; неверный ключ — функция выключена со строкой ошибки (сборка без
 	// проверенной переменной START_FEED_PUBKEYS не должна выходить: её проверяет windows.yml).
@@ -86,57 +101,109 @@ func start(cfg Config, sddl string, echo io.Writer) (*running, error) {
 	}
 	l.Log(engine.LevelInfo, feedKeys.LogLine())
 	owner := NewOwner(store, l)
-	srv, err := NewServer(ServerOptions{Log: l, Build: Build, Signed: false, HelloTimeout: cfg.HelloTimeout, Access: owner})
+	srv, err := NewServer(ServerOptions{Log: l, Build: Build, Signed: signing.Signed, HelloTimeout: cfg.HelloTimeout, Access: owner})
 	if err != nil {
 		return nil, errors.Join(err, l.Close())
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		return nil, errors.Join(fmt.Errorf("executable: %w", err), l.Close())
-	}
+	updates := newUpdater(cfg, store, l, signing, events)
 	keys := service.NewWGKeys(store, l)
-	r := &runner{log: l, keys: keys, cacheDir: cfg.CacheDir(), dns: cfg.TunnelDNS, probeURL: vcfg.ProbeURL}
-	// Монитор сети и WFP не открылись — служба всё равно стартует (интерфейс видит состояние и причину), а «Подключить»
-	// отказывает с кодом network_unavailable / kill_switch_failed: без них подключение без утечек невозможно.
-	if r.mon, r.monErr = winnet.NewMonitor(l); r.monErr != nil {
-		l.Log(engine.LevelError, "network monitor is not started (connect will fail with network_unavailable): "+redact.Line(r.monErr.Error()))
-	} else {
-		r.prot = winnet.NewProtector(r.mon, l)
-	}
+	r := &runner{log: l, keys: keys, cacheDir: cfg.CacheDir(), dns: cfg.TunnelDNS, probeURL: vcfg.ProbeURL,
+		logLevel: EngineLogLevel}
+	// WFP — первым: при «Подключать VPN при включении компьютера» интернет закрывается раньше всего остального (ниже).
+	// WFP или монитор сети не открылись — служба всё равно стартует (интерфейс видит состояние и причину), а «Подключить»
+	// отказывает с кодом kill_switch_failed / network_unavailable: без них подключение без утечек невозможно.
 	if r.fw, r.fwErr = firewall.Open(exe); r.fwErr != nil {
 		l.Log(engine.LevelError, "wfp is not opened (connect will fail with kill_switch_failed): "+redact.Line(r.fwErr.Error()))
+		events.Error(EventKillSwitchError, "Tayra VPN service: the kill switch (WFP) is not available, the VPN does not connect: "+
+			r.fwErr.Error())
 	} else {
 		l.Log(engine.LevelInfo, "kill switch: wfp session opened, service sockets matched by "+r.fw.Who)
 	}
+	// «Подключать VPN при включении компьютера» (bootconnect.go): решение и его причина — строкой журнала всегда.
+	first, bootErr := false, error(nil)
+	if !cfg.Console {
+		first, bootErr = firstStartInBoot()
+	}
+	atBoot, level, line := BootConnectAtStart(LoadBootConnect(store), first, bootErr, cfg.Console)
+	l.Log(level, line)
 	fetch := service.Fetcher{Client: &http.Client{Timeout: service.FeedTimeout}, UserAgent: "TayraWindows/" + Build}
 	m := service.New(vcfg, l, store, fetch, r, func(st service.Status) {
 		if err := srv.PublishStatus(st); err != nil {
 			l.Log(engine.LevelError, "events: "+err.Error())
 		}
 	})
+	// Решение владельца 03.11.2026: при подключении после включения компьютера интернет закрыт с первого действия службы
+	// (kill switch «держать» по сохранённой ленте) — до монитора сети, канала и самого подключения (Restore ниже). Время
+	// с включения Windows — в журнале: столько трафик мог идти мимо VPN до запуска службы (фильтры без PERSISTENT, docs/08,
+	// «Kill switch с включения компьютера»).
+	if atBoot {
+		if err := m.HoldAtBoot(); err != nil {
+			l.Log(engine.LevelError, "connect at windows start: hold: "+err.Error())
+		} else if m.Status().KillSwitch == service.KillSwitchHolding {
+			l.Log(engine.LevelInfo, fmt.Sprintf("connect at windows start: the internet is closed %s after windows started "+
+				"(uptime without sleep)", windows.DurationSinceBoot().Round(time.Millisecond)))
+		}
+	}
+	if r.mon, r.monErr = winnet.NewMonitor(l); r.monErr != nil {
+		l.Log(engine.LevelError, "network monitor is not started (connect will fail with network_unavailable): "+redact.Line(r.monErr.Error()))
+	} else {
+		r.prot = winnet.NewProtector(r.mon, l)
+	}
 	srv.SetVPN(m.Status)
 	owner.WatchKillSwitch(func() string { return m.Status().KillSwitch })
 	registerMethods(srv, methodDeps{machine: m, keys: keys, owner: owner, ids: NewDeviceIDs(store, l, machineModel), logs: l,
-		store: store, feeds: feedKeys, log: l})
+		store: store, feeds: feedKeys, updates: updates, log: l})
 	go m.Run()
 	stopNet := func() {}
 	if r.mon != nil {
 		stopNet = watchNetwork(r.mon, m)
 	}
-	policy := ClientPolicy{Image: cfg.ClientImage, Tool: exe}
+	policy := ClientPolicy{Image: cfg.ClientImage, Tool: exe, Publisher: signing.ClientCheck()}
 	p, err := ListenPipes(srv, DefaultPipes, l, policy.Accept)
 	if err != nil {
 		l.Log(engine.LevelError, "ipc: "+err.Error())
 		stopNet()
+		updates.Close()
 		m.Close()
 		r.shutdown()
 		return nil, errors.Join(err, l.Close())
 	}
-	if err := m.Restore(); err != nil {
+	if err := m.Restore(atBoot); err != nil {
 		l.Log(engine.LevelError, "vpn restore: "+err.Error())
 	}
 	l.Log(engine.LevelInfo, "service started")
-	return &running{log: l, pipes: p, machine: m, run: r, stopNet: stopNet}, nil
+	events.Info(EventServiceStarted, fmt.Sprintf("Tayra VPN service %s started (%s)", Build, SigningMode))
+	return &running{log: l, events: events, pipes: p, machine: m, updates: updates, run: r, stopNet: stopNet}, nil
+}
+
+// newUpdater — обновление по подписанному списку версий (update.go) с параметрами сборки (ReleaseListPubKeys,
+// ReleaseMirrorURL, Build) и режимом подписи; прошлые загрузки и журнал прошлой установки — сначала в журнал и прочь
+// (CleanupUpdates). Неверный параметр сборки — обновления выключены со строкой ошибки (CI такую сборку не выпускает).
+func newUpdater(cfg Config, store service.Store, l engine.Logger, signing Signing, events EventLog) *Updater {
+	dir := filepath.Join(cfg.DataDir, UpdateDirName)
+	CleanupUpdates(dir, l)
+	keys, err := ParseReleaseListKeys(ReleaseListPubKeys)
+	if err != nil {
+		l.Log(engine.LevelError, "update: release list keys of this build are invalid, updates are off: "+err.Error())
+		keys = nil
+	}
+	mirror, err := ParseReleaseMirror(ReleaseMirrorURL)
+	if err != nil {
+		l.Log(engine.LevelError, "update: the mirror of this build is invalid, it is not used: "+err.Error())
+		mirror = nil
+	}
+	code, err := BuildCode(Build)
+	if err != nil {
+		l.Log(engine.LevelWarn, "update: "+err.Error()+": updates are off")
+	}
+	u := NewUpdater(UpdaterConfig{Keys: keys, Mirror: mirror, Installed: code, Dir: dir, UserAgent: "TayraWindows/" + Build,
+		ListTimeout: UpdateListTimeout, IdleTimeout: UpdateIdleTimeout, Authenticode: signing.InstallerCheck(),
+		AuthenticodeMode: signing.AuthenticodeMode(), Started: func(msg string) { events.Info(EventUpdateStarted, msg) }},
+		&http.Client{}, store, l, LaunchInstaller)
+	for _, line := range u.LogLines() {
+		l.Log(engine.LevelInfo, line)
+	}
+	return u
 }
 
 // watchNetwork — смена сети мимо туннеля → переподключение по автомату (события идут пачкой: пауза 1 с после
@@ -173,17 +240,12 @@ func (r *running) stop(reason string) error {
 	if err != nil {
 		r.log.Log(engine.LevelWarn, "ipc close: "+err.Error())
 	}
+	r.updates.Close()
 	r.machine.Close()
 	r.run.shutdown()
 	r.log.Log(engine.LevelInfo, "service stopped")
+	r.events.Info(EventServiceStopped, "Tayra VPN service stopped: "+reason)
 	return errors.Join(err, r.log.Close())
-}
-
-// resume — Windows проснулась: переподключение по автомату.
-func (r *running) resume(what string) {
-	if err := r.machine.NetworkChanged(what); err != nil {
-		r.log.Log(engine.LevelError, "resume is not handled: "+err.Error())
-	}
 }
 
 // RunService — служба под SCM (svc.Run).
@@ -194,7 +256,7 @@ func RunService() error {
 type handler struct{}
 
 // Execute — обработчик SCM: Stop и Shutdown останавливают службу (VPN не отключается: kill switch держит до возвращения
-// службы, docs/08); PowerEvent — пробуждение ведёт к переподключению; SessionChange — строка журнала: VPN компьютера
+// службы, docs/08); PowerEvent — пробуждение возвращает VPN в прежнее состояние (onPowerEvent); SessionChange — строка журнала: VPN компьютера
 // при выходе, блокировке и смене пользователя Windows продолжает работать (docs/08, «Владелец устройства и другие
 // пользователи Windows»).
 func (h *handler) Execute(_ []string, r <-chan svc.ChangeRequest, s chan<- svc.Status) (specific bool, code uint32) {
@@ -205,22 +267,22 @@ func (h *handler) Execute(_ []string, r <-chan svc.ChangeRequest, s chan<- svc.S
 		dir, err = ServiceDataDir()
 	}
 	if err != nil {
-		reportEvent(fmt.Sprintf("start failed: %v", err))
+		reportEvent(EventStartFailed, fmt.Sprintf("Tayra VPN service: start failed: %v", err))
 		return true, ExitStartFailed
 	}
 	cfg := Defaults(dir, exe, false)
 	run, err := start(cfg, DataDirSDDL(ServiceSID(ServiceName)), nil)
 	if err != nil {
-		reportEvent(fmt.Sprintf("start failed: %v", err))
+		reportEvent(EventStartFailed, fmt.Sprintf("Tayra VPN service: start failed: %v", err))
 		return true, ExitStartFailed
 	}
 	defer func() {
 		if p := recover(); p != nil {
 			msg := fmt.Sprintf("panic in the service control loop: %s\n%s", redact.Line(fmt.Sprint(p)), redact.Line(string(debug.Stack())))
 			run.log.Log(engine.LevelError, msg)
-			reportEvent(msg)
+			reportEvent(EventPanic, "Tayra VPN service: "+msg)
 			if err := run.stop("panic"); err != nil {
-				reportEvent("stop after panic: " + err.Error())
+				reportEvent(EventStopFailed, "Tayra VPN service: stop after panic: "+err.Error())
 			}
 			specific, code = true, ExitPanic
 		}
@@ -237,16 +299,12 @@ func (h *handler) Execute(_ []string, r <-chan svc.ChangeRequest, s chan<- svc.S
 				reason = "shutdown"
 			}
 			if err := run.stop(reason); err != nil {
-				reportEvent("stop: " + err.Error())
+				reportEvent(EventStopFailed, "Tayra VPN service: stop: "+err.Error())
 			}
 			return false, 0
 		case svc.PowerEvent:
-			run.log.Log(engine.LevelInfo, "power event: "+powerEventName(c.EventType))
-			// Пробуждение (PBT_APMRESUMEAUTOMATIC приходит всегда, PBT_APMRESUMESUSPEND — если пользователь за компьютером):
-			// проверка подключения; второе событие автомат проглотит как «уже переподключается».
-			if c.EventType == pbtAPMRESUMEAUTOMATIC || c.EventType == pbtAPMRESUMESUSPEND {
-				run.resume("resume after sleep")
-			}
+			// Пробуждение после сна или гибернации (и быстрого запуска Windows) — VPN в то состояние, которое было (power.go).
+			onPowerEvent(run.machine, run.log, c.EventType)
 		case svc.SessionChange:
 			// Решение W2: VPN — для всего компьютера; выход владельца, блокировка и быстрая смена пользователя его не
 			// отключают (kill switch и туннель остаются, пока владелец не нажмёт «Отключить»).
@@ -257,7 +315,7 @@ func (h *handler) Execute(_ []string, r <-chan svc.ChangeRequest, s chan<- svc.S
 	}
 	// Канал SCM закрылся без Stop: так не бывает при обычной работе svc.Run — остановка со строкой журнала.
 	if err := run.stop("control channel closed"); err != nil {
-		reportEvent("stop: " + err.Error())
+		reportEvent(EventStopFailed, "Tayra VPN service: stop: "+err.Error())
 	}
 	return false, 0
 }
@@ -289,41 +347,16 @@ func RunConsole() error {
 	return run.stop("ctrl+c")
 }
 
-// reportEvent — сбой до журнала службы или вне его: журнал событий Windows «Приложение», источник TayraVpn
-// (регистрацию источника делает установщик, W4; без неё событие видно с пометкой «описание не найдено», текст — в
-// данных события). Не открылся и он — сообщить больше некуда, кроме кода выхода службы для SCM.
-func reportEvent(msg string) {
-	el, err := eventlog.Open(ServiceName)
-	if err != nil {
+// reportEvent — сбой до журнала службы или вне его: журнал событий Windows «Приложение», источник EventSource
+// (регистрирует установщик — команда install; без регистрации событие видно с пометкой «описание не найдено», текст — в
+// данных события). Не записалось и оно — сообщить больше некуда, кроме кода выхода службы для SCM.
+func reportEvent(id uint32, msg string) {
+	sink := winEventSink{}
+	if id == EventStopFailed {
+		sink.Warning(id, redact.Line(msg)) //nolint:errcheck // это и есть последний путь сообщить о сбое: дальше — код выхода службы для SCM
 		return
 	}
-	defer el.Close()              //nolint:errcheck // журнал событий только пишется; ошибка закрытия ничего не меняет
-	el.Error(1, redact.Line(msg)) //nolint:errcheck // это и есть последний путь сообщить о сбое: дальше — код выхода
-}
-
-// События питания (WM_POWERBROADCAST, winuser.h): их нет в golang.org/x/sys/windows.
-const (
-	pbtAPMSUSPEND           = 0x4
-	pbtAPMRESUMESUSPEND     = 0x7
-	pbtAPMPOWERSTATUSCHANGE = 0xA
-	pbtAPMRESUMEAUTOMATIC   = 0x12
-	pbtPOWERSETTINGCHANGE   = 0x8013
-)
-
-func powerEventName(t uint32) string {
-	switch t {
-	case pbtAPMSUSPEND:
-		return "suspend"
-	case pbtAPMRESUMESUSPEND:
-		return "resume (user)"
-	case pbtAPMRESUMEAUTOMATIC:
-		return "resume (automatic)"
-	case pbtAPMPOWERSTATUSCHANGE:
-		return "power status change"
-	case pbtPOWERSETTINGCHANGE:
-		return "power setting change"
-	}
-	return fmt.Sprintf("event 0x%x", t)
+	sink.Error(id, redact.Line(msg)) //nolint:errcheck // см. выше
 }
 
 func sessionChangeText(c svc.ChangeRequest) string {

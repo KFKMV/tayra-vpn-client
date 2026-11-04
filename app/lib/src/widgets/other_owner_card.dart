@@ -48,7 +48,7 @@ class _OtherOwnerCardState extends State<OtherOwnerCard> {
       listenable: Listenable.merge([s.vpn, s.vpn.owner]),
       builder: (context, _) {
         if (s.vpn.owner.value != VpnOwner.other) return const SizedBox.shrink();
-        if (s.vpn.value.hold?.reason != killSwitchHoldReason) {
+        if (!isKillSwitchHold(s.vpn.value.hold)) {
           return NoticeCard(
             key: const Key('vpn-other-owner'),
             text: l.homeVpnOtherOwner,

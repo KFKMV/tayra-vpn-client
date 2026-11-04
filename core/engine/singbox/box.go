@@ -135,7 +135,12 @@ func Start(ctx context.Context, o StartOptions) (*Box, error) {
 			dialers[e.Tag] = d
 		}
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	// Жизнь sing-box — до Box.Close, а не до конца контекста запуска: служба Windows запускает туннель в контексте своей
+	// операции подключения (service.Machine.exec), и тот отменяется, как только операция кончилась — сразу после
+	// «подключено». От отменённого контекста sing-box обрывал каждое новое соединение из TUN (стек gVisor: «report
+	// handshake success: broken pipe» через 0 мс) и запросы DNS, а замер шёл мимо TUN и отвечал (полевой отчёт 0.9.2,
+	// 03.11.2026; docs/08, «Туннель»). Значения контекста запуска остаются, отмена — нет.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	ctx = filemanager.WithDefault(ctx, o.Spec.CacheDir, o.Spec.CacheDir, os.Getuid(), os.Getgid())
 	ctx = context.WithValue(ctx, dialersKey{}, dialers)
 	ctx = context.WithValue(ctx, networkDNSKey{}, networkDNSDeps{r: o.NetworkDNS, log: o.Log})

@@ -8,8 +8,25 @@ import 'dart:typed_data';
 /// Версия протокола; другая у службы — `ipc_version_mismatch`.
 const ipcProtocolVersion = 1;
 
-/// Предел тела кадра — 16 МиБ.
+/// Предел тела кадра службы (ответ, событие) — 16 МиБ: самые большие — журнал службы (`log.read`) и лента.
 const ipcMaxFrame = 16 << 20;
+
+/// Предел первого кадра (`hello`) — 4 КиБ: служба читает его тело только после проверки клиента.
+const ipcMaxHelloFrame = 4 << 10;
+
+/// Предел запроса после `hello` — 16 КиБ, кроме методов из [ipcMaxRequestFrameByMethod].
+const ipcMaxRequestFrame = 16 << 10;
+
+/// Свои пределы запроса: `feed.start` несёт ленту до 8 МиБ в base64 — 12 МиБ.
+const ipcMaxRequestFrameByMethod = {'feed.start': 12 << 20};
+
+/// Сколько памяти служба держит под тела запросов всех соединений вместе — 16 МиБ (`RequestBudget`).
+const ipcRequestBudget = 16 << 20;
+
+/// Предел запроса метода [method] (как `MaxRequestFrameFor` службы).
+int ipcRequestLimit(String method) => method == 'hello'
+    ? ipcMaxHelloFrame
+    : ipcMaxRequestFrameByMethod[method] ?? ipcMaxRequestFrame;
 
 /// Канал команд (запрос — ответ).
 const ipcCmdPipe = r'\\.\pipe\TayraVpn\cmd';
@@ -35,6 +52,12 @@ const ipcMethods = [
   'log.read',
   'log.retention',
   'feed.start',
+  'boot.connect',
+  // Обновление (W4): проверку, загрузку и запуск установщика делает служба (core/winsvc/update.go).
+  'update.check',
+  'update.install',
+  'update.cancel',
+  'update.state',
 ];
 
 /// События протокола 1.
@@ -54,11 +77,27 @@ const ipcErrorCodes = [
   'start_feed_invalid',
   'start_feed_signature_invalid',
   'start_feed_expired',
+  // Обновление службой (W4; docs/05-errors.md, «Обновления Windows»).
+  'update_off',
+  'update_busy',
+  'update_not_available',
+  'update_list_unavailable',
+  'update_list_invalid',
+  'update_list_signature_invalid',
+  'update_list_wrong_app',
+  'update_list_expired',
+  'update_list_rollback',
+  'update_download_failed',
+  'update_storage_failed',
+  'update_size_mismatch',
+  'update_hash_mismatch',
+  'update_signature_invalid',
+  'update_installer_failed',
 ];
 
 /// Коды интерфейса Windows (docs/05-errors.md, «Служба Windows»).
 abstract final class WindowsCodes {
-  /// Команды службы, которой на Windows ещё нет (W2–W4): отказ явный, без обращения к службе.
+  /// Команды службы Android, которых у службы Windows нет: отказ явный, без обращения к службе.
   static const notSupported = 'not_supported_on_windows';
 
   /// Сервер канала — не процесс службы TayraVpn из SCM (GetNamedPipeServerProcessId ≠ PID службы).
@@ -83,13 +122,17 @@ class IpcError implements Exception {
   String toString() => 'IpcError($code): $message';
 }
 
-/// Кадр: длина тела 4 байта (uint32 little-endian), затем UTF-8 JSON.
+/// Кадр запроса: длина тела 4 байта (uint32 little-endian), затем UTF-8 JSON. Больше предела метода
+/// ([ipcRequestLimit]) — [IpcError] `ipc_frame_too_large` здесь, до отправки: служба такой кадр всё равно не примет.
 Uint8List encodeFrame(Map<String, Object?> message) {
   final body = utf8.encode(jsonEncode(message));
-  if (body.isEmpty || body.length > ipcMaxFrame) {
+  final method = message['method'];
+  final name = method is String ? method : '';
+  final limit = ipcRequestLimit(name);
+  if (body.isEmpty || body.length > limit) {
     throw IpcError(
       'ipc_frame_too_large',
-      'frame of ${body.length} bytes (limit $ipcMaxFrame)',
+      'request $name of ${body.length} bytes (limit $limit)',
     );
   }
   final out = Uint8List(4 + body.length);
@@ -98,7 +141,7 @@ Uint8List encodeFrame(Map<String, Object?> message) {
   return out;
 }
 
-/// Длина тела по заголовку кадра; 0 или больше предела — [IpcError] `ipc_frame_too_large`.
+/// Длина тела по заголовку кадра службы; 0 или больше [ipcMaxFrame] — [IpcError] `ipc_frame_too_large`.
 int frameLength(Uint8List header) {
   final n = ByteData.sublistView(header, 0, 4).getUint32(0, Endian.little);
   if (n == 0 || n > ipcMaxFrame) {

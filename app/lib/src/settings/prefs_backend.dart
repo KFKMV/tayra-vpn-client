@@ -35,6 +35,9 @@ class PrefsSettingsBackend implements SettingsBackend {
   @override
   Future<void> write(String key, String value) =>
       _prefs.setString('$_prefix$key', value);
+
+  @override
+  Future<void> remove(String key) => _prefs.remove('$_prefix$key');
 }
 
 /// Очередь отчётов о блокировках в SharedPreferences (ключ `queue.block_reports`), пока она не переехала в `:vpn`

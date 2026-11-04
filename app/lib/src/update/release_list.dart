@@ -63,6 +63,13 @@ abstract final class UpdateCodes {
   static const installStorage = 'update_install_storage';
   static const settingsUnavailable = 'update_settings_unavailable';
 
+  /// Коды службы Windows (W4, update.*; core/winsvc/update.go).
+  static const off = 'update_off';
+  static const busy = 'update_busy';
+  static const notAvailable = 'update_not_available';
+  static const signatureInvalid = 'update_signature_invalid';
+  static const installerFailed = 'update_installer_failed';
+
   /// Все коды, которые видит пользователь: у каждого — текст en и ru (test/l10n_test.dart).
   static const all = [
     listUnavailable, listInvalid, listSignatureInvalid, listWrongApp, //
@@ -74,6 +81,7 @@ abstract final class UpdateCodes {
     installInvalid,
     installStorage,
     settingsUnavailable,
+    off, busy, notAvailable, signatureInvalid, installerFailed, //
   ];
 }
 

@@ -94,7 +94,7 @@ void main() {
         log,
       );
       final sub = syncLogRetention(log, settings);
-      // По умолчанию — «Не хранить»: срока нет, в памяти — текущий запуск.
+      // По умолчанию — «Только в памяти»: срока нет, в памяти — текущий запуск.
       expect(log.retention, isNull);
       expect(
         log.entries.last.message,

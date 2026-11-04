@@ -7,6 +7,7 @@ import '../../l10n/app_localizations.dart';
 import '../app.dart';
 import '../check/connection_check.dart';
 import '../errors/error_text.dart';
+import '../theme/tayra_theme.dart';
 import '../vpn/vpn_api.g.dart';
 import '../widgets/common.dart';
 
@@ -352,7 +353,7 @@ class _Item extends StatelessWidget {
     final (icon, color, label) = switch (status) {
       CheckStatus.ok => (
         Icons.check_circle_outline,
-        scheme.primary,
+        accentText(scheme),
         l.checkStatusOk,
       ),
       CheckStatus.warning => (

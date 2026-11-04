@@ -50,6 +50,9 @@ class FakeWindowsService {
   String state = 'disconnected';
   String? errorCode;
   String killSwitch = 'off';
+
+  /// `kill_switch_reason` при `holding` (например, `boot_connect` — интернет закрыт с включения компьютера).
+  String? killSwitchReason;
   int? since;
 
   /// Чем кончается connect при ленте: null — подключено, иначе — отказ с этим кодом.
@@ -76,10 +79,51 @@ class FakeWindowsService {
     'log.read',
     'log.retention',
     'feed.start',
+    'boot.connect',
+    'update.check',
+    'update.install',
+    'update.cancel',
+    'update.state',
+  };
+
+  /// Обновление у службы (update.*, core/winsvc/update.go): выпуск, который «найдёт» проверка (null — новее нет), отказ
+  /// следующего действия, фаза и запуск установщика.
+  Map<String, Object?>? updateRelease;
+  String? updateFails;
+  String updatePhase = 'idle';
+  String updateChannel = '';
+  int updateReceived = 0;
+  int updateCheckedMs = 0;
+  Map<String, Object?>? updateError;
+  int? installerStarted;
+
+  /// Фазы, через которые служба проходит до итога (каждый update.state — следующая): проверка и загрузка.
+  final updateSteps = <String>[];
+
+  Map<String, Object?> updateState() => {
+    'phase': updatePhase,
+    'channel': updateChannel,
+    'installed_code': 1,
+    'release':
+        updatePhase == 'available' ||
+            updatePhase == 'downloading' ||
+            updatePhase == 'verifying' ||
+            updatePhase == 'installing'
+        ? updateRelease
+        : null,
+    'received': updateReceived,
+    'from_mirror': false,
+    'error': updateError,
+    'checked_at_ms': updateCheckedMs,
+    'authenticode': 'if_signed',
   };
 
   /// Срок хранения журнала у службы (log.retention); null — интерфейс не передавал (у службы — 0 по умолчанию).
   int? retentionDays;
+
+  /// «Подключать VPN при включении компьютера» у службы (boot.connect); null — интерфейс не передавал (у службы —
+  /// false по умолчанию).
+  bool? connectOnBoot;
 
   /// Параметры последнего feed.start (подпись проверяет настоящая служба — core/winsvc; здесь — запись).
   Map<String, Object?>? startFeed;
@@ -108,7 +152,7 @@ class FakeWindowsService {
     'current': null,
     'connected_since_ms': since,
     'kill_switch': killSwitch,
-    'kill_switch_reason': null,
+    'kill_switch_reason': killSwitch == 'holding' ? killSwitchReason : null,
     'feed_source': feedUrl != null,
     'owner': relation(user),
     'variants': <Object?>[],
@@ -249,6 +293,61 @@ class FakeWindowsService {
         final changed = days != (retentionDays ?? 0);
         retentionDays = days;
         return {'days': days, 'changed': changed};
+      case 'boot.connect':
+        final on = p!['enabled']! as bool;
+        final changed = on != (connectOnBoot ?? false);
+        connectOnBoot = on;
+        return {'enabled': on, 'changed': changed};
+      case 'update.check':
+        if (updateFails case final code?) {
+          throw IpcError(code, 'update.check refused');
+        }
+        updateChannel = p!['channel']! as String;
+        updateError = null;
+        updatePhase = 'checking';
+        updateSteps
+          ..clear()
+          ..add(updateRelease == null ? 'up_to_date' : 'available');
+        return updateState();
+      case 'update.install':
+        if (updatePhase != 'available' ||
+            p!['version_code'] != updateRelease?['version_code']) {
+          throw IpcError('update_not_available', 'check again');
+        }
+        updateError = null;
+        updatePhase = 'downloading';
+        final size = updateRelease!['size_bytes']! as int;
+        updateSteps
+          ..clear()
+          ..addAll(['downloading:${size ~/ 2}', 'verifying', 'installing']);
+        return updateState();
+      case 'update.cancel':
+        if (updatePhase == 'downloading') {
+          updatePhase = 'available';
+          updateSteps.clear();
+        }
+        return updateState();
+      case 'update.state':
+        if (updateSteps.isNotEmpty) {
+          final next = updateSteps.removeAt(0);
+          final (phase, got) = next.contains(':')
+              ? (next.split(':')[0], int.parse(next.split(':')[1]))
+              : (next, updateReceived);
+          updatePhase = phase;
+          updateReceived = got;
+          if (phase == 'available' || phase == 'up_to_date') {
+            updateCheckedMs = DateTime.utc(
+              2026,
+              11,
+              3,
+              12,
+            ).millisecondsSinceEpoch;
+          }
+          if (phase == 'installing') {
+            installerStarted = updateRelease!['version_code']! as int;
+          }
+        }
+        return updateState();
       case 'feed.start':
         if (feedUrl == null) {
           throw IpcError('feed_source_missing', 'no device feed url');
@@ -380,7 +479,7 @@ Future<WindowsHarness> windowsHarness({
     platform: platform,
     account: account,
     update: update,
-    // Windows: обновления APK выключены явно (main.dart, _updateConfig).
+    // Windows: обновление делает служба (W4, update.*; main.dart): ключей списка у интерфейса нет.
     updates: UpdateController(
       config: UpdateConfig(keys: const [], mirror: null),
       client: panel.client(),
@@ -392,6 +491,8 @@ Future<WindowsHarness> windowsHarness({
       log: log,
       installedBuild: 1,
       vpnOn: () => false,
+      service: bridge,
+      servicePoll: const Duration(milliseconds: 10),
     ),
     reports: BlockReportQueue(MemoryQueueStore(), log),
     route: ApiRoute(api: api, vpn: vpn, account: account, log: log),

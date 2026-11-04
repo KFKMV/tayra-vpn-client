@@ -12,6 +12,7 @@ import 'config.dart';
 import 'diag/jank_watch.dart';
 import 'log.dart';
 import 'platform/platform.dart';
+import 'platform/windows/windows_shell.dart';
 import 'reports/block_report_queue.dart';
 import 'screens/home_screen.dart';
 import 'screens/setup_screen.dart';
@@ -66,6 +67,10 @@ class AppServices {
   /// Токен текущей сессии; null — вход не выполнен. Читает TayraApi (Authorization: Bearer).
   String? sessionToken;
 
+  /// Оболочка Windows: трей, автозапуск, уведомления (main.dart ставит её после запуска служб); null — Android или
+  /// оболочки нет (тесты без раннера).
+  WindowsShell? desktop;
+
   /// Ответы Telegram, пришедшие ссылкой App Link (/app-return/telegram): их ждёт экран входа.
   final telegramReturns = StreamController<TelegramReturn>.broadcast();
 
@@ -101,6 +106,7 @@ class AppServices {
     log.warn('session ended on the panel: signing in again');
     await tokens.delete();
     sessionToken = null;
+    await desktop?.signedOut();
     navigator.currentState?.popUntil((r) => r.isFirst);
     await account.clear();
     final ctx = messenger.currentContext;
@@ -241,6 +247,7 @@ class _TayraAppState extends State<TayraApp> {
     await s.tokens.delete();
     s.sessionToken = null;
     await s.account.clear();
+    await s.desktop?.signedOut();
     s.log.info('signed out');
     if (mounted) setState(() {});
   }

@@ -2,8 +2,8 @@
 # ./winsvc/... и ./cmd/... — ядро Android он не проверяет (там свои проверки android.yml).
 #
 #   - forbidigo — в службе нет запуска процессов: os/exec, os.StartProcess, CreateProcess*, ShellExecute*, WinExec
-#     (правило LOLBAS, VPN-system docs/16, «3. Windows»). Единственное будущее исключение — свой подписанный updater (W4):
-#     оно добавляется сюда явно, с причиной;
+#     (правило LOLBAS, VPN-system docs/16, «3. Windows»). Единственное исключение (W4) — свой установщик обновления:
+#     windows.CreateProcess только в winsvc/updater_windows.go (LaunchInstaller), ниже в exclusions, с причиной;
 #   - errcheck и nolintlint — правило «ошибки не теряются» (правила проекта, «Ошибки»): не проверенная ошибка — только
 #     //nolint:errcheck // причина.
 version: "2"
@@ -37,3 +37,11 @@ linters:
       # Тесты: не проверенная ошибка в тесте видна падением самого теста, а не тихим сбоем службы.
       - path: _test\.go
         linters: [errcheck]
+      # Единственный запуск процесса в службе (W4; docs/08-windows-architecture.md, «Обновление»): свой установщик
+      # обновления, скачанный в папку службы и проверенный по подписанному списку версий (размер, SHA-256; Authenticode —
+      # в подписанной сборке), запускает LaunchInstaller. Причина: заменить файлы в Program Files и службу может только
+      # процесс с правами администратора, а интерфейс работает без них (asInvoker). Исключение — только этот файл и только
+      # windows.CreateProcess; os/exec, ShellExecute, CreateProcessAsUser и остальное запрещены и здесь.
+      - path: ^winsvc/updater_windows\.go$
+        linters: [forbidigo]
+        text: "use of `windows\\.CreateProcess` forbidden"

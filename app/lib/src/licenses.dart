@@ -13,9 +13,11 @@ import 'log.dart';
 /// тегом `v<версия>` (tool/source-archive.sh, docs/04-build-and-release.md, «Исходники выпусков»).
 const sourceRepository = 'https://github.com/KFKMV/tayra-vpn-client';
 
-/// Исходники версии [version] — тег выпуска в [sourceRepository].
-Uri sourceCodeUrl(String version) =>
-    Uri.parse('$sourceRepository/tree/v$version');
+/// Исходники версии [version] — тег выпуска в [sourceRepository]: `v<версия>` у Android, `win-v<версия>` у Windows
+/// ([windows]; выпуски клиентов публикуются своими тегами — версии и коммиты могут различаться, docs/04, «Исходники
+/// выпусков»).
+Uri sourceCodeUrl(String version, {bool windows = false}) =>
+    Uri.parse('$sourceRepository/tree/${windows ? 'win-v' : 'v'}$version');
 
 /// Текст лицензии самого приложения (GPL-3.0) — тот же файл, что запись «Tayra VPN» в [licensesIndexAsset].
 const appLicenseAsset = 'assets/licenses/GPL-3.0.txt';

@@ -19,8 +19,24 @@ Users — чтение и запись данных без `FILE_CREATE_PIPE_INS
 
 ## Кадр
 
-4 байта — длина тела, `uint32` little-endian, от 1 до 16 777 216 (16 МиБ); затем тело — UTF-8 JSON одного сообщения.
-Длина 0 или больше предела — ошибка `ipc_frame_too_large`, и служба закрывает соединение (тело не читается).
+4 байта — длина тела, `uint32` little-endian; затем тело — UTF-8 JSON одного сообщения. Пределы разные: большой — только
+у кадров службы (их читает интерфейс), у запросов — свой у каждого метода (внешний аудит 03.11.2026: раньше любой
+локальный процесс мог заставить службу выделить до 16 МиБ на соединение ещё до проверки клиента).
+
+| Кадр | Предел | Константа (Go / Dart) |
+|---|---|---|
+| Службы: ответ, событие | 16 МиБ (16 777 216) — журнал `log.read` до 6 МиБ, лента `feed.state` | `MaxFrame` / `ipcMaxFrame`, `x-max-frame` |
+| Первый кадр клиента (`hello`) | 4 КиБ (4096) | `MaxHelloFrame` / `ipcMaxHelloFrame`, `x-max-hello-frame` |
+| Запрос после `hello` | 16 КиБ (16 384) | `MaxRequestFrame` / `ipcMaxRequestFrame`, `x-max-request-frame` |
+| Запрос `feed.start` | 12 МиБ (12 582 912): лента до 8 МиБ (`service.FeedMaxBytes`) в base64 с подписью | `MaxRequestFrameFor` / `ipcMaxRequestFrameByMethod`, `x-max-request-frame-by-method` |
+| Тела запросов всех соединений вместе | 16 МиБ (16 777 216) | `RequestBudget` / `ipcRequestBudget`, `x-request-budget` |
+| Тело после заголовка | за 10 с (`hello` — в срок `hello`, 5 с) | `FrameBodyTimeout` |
+
+Длина 0 или больше предела — ошибка `ipc_frame_too_large`. Заголовок длиннее самого большого предела запроса (12 МиБ)
+или памяти под тело сейчас нет (бюджет занят другими запросами) — ответ и закрытие соединения: тело не читается.
+Запрос в пределах 12 МиБ, но больше предела своего метода, — ответ `ipc_frame_too_large` с тем же `id`, соединение
+живо. Интерфейс проверяет предел метода сам, до отправки (`encodeFrame`). Кадр клиента в канале событий служба не
+читает вовсе: только заголовок, затем закрытие.
 
 ## Сообщения
 
@@ -35,11 +51,12 @@ Users — чтение и запись данных без `FILE_CREATE_PIPE_INS
 ## Порядок
 
 1. Клиент подключается и первым кадром шлёт `hello`: `{"protocol": 1, "build": "0.1.20+21"}`.
-2. Служба читает кадр и проверяет клиента (олицетворение возможно только после чтения): образ — `<папка службы>\Tayra.exe` (или `tayra-service.exe` той же папки, запущенный с повышением, — команда
+2. Служба читает **только 4 байта заголовка** первого кадра и проверяет клиента (олицетворение возможно только после
+   чтения, заголовка для этого хватает; тело — только у принятого клиента и не больше 4 КиБ): образ — `<папка службы>\Tayra.exe` (или `tayra-service.exe` той же папки, запущенный с повышением, — команда
    администратора),
    интерактивная сессия (не 0) — та же у процесса и токена, пользователь токена — пользователь этой сессии
-   (`WTSQueryUserToken`), уровень — «идентификация». Не принят — `ipc_client_rejected` и закрытие; причина — только в
-   журнале службы. Версий и сборки такой клиент не узнаёт.
+   (`WTSQueryUserToken`), уровень — «идентификация». Не принят — `ipc_client_rejected` (`id` ответа — 0: номер `hello`
+   в непрочитанном теле) и закрытие; причина — только в журнале службы. Версий и сборки такой клиент не узнаёт.
 3. `protocol` не 1 — `ipc_version_mismatch` (в `message` — обе версии) и закрытие.
 4. Ответ `hello`: `{"protocol": 1, "build": "<сборка службы>", "core": "<tayra-core>", "signed": false}`. `signed` —
    служба подписана и проверяет издателя клиента (`WinVerifyTrust`); до OV-сертификата — `false`.
@@ -49,8 +66,9 @@ Users — чтение и запись данных без `FILE_CREATE_PIPE_INS
 
 ## Методы протокола 1
 
-Протокол 1 дополнен командами VPN в W1 и командами устройства, ленты и журнала в W2 до первого выпуска Windows
-(выпущенных клиентов протокола 1 нет, интерфейс и служба всегда из одной сборки), поэтому версия не поднималась.
+Протокол 1 дополнен командами VPN в W1, командами устройства, ленты и журнала в W2, `boot.connect` в W3 и `update.*` в W4 до первого
+выпуска Windows (выпущенных клиентов протокола 1 нет, интерфейс и служба всегда из одной сборки), поэтому версия не
+поднималась.
 
 | Метод | Параметры | Ответ |
 |---|---|---|
@@ -67,12 +85,18 @@ Users — чтение и запись данных без `FILE_CREATE_PIPE_INS
 | `log.read` | — | `lines` — строки `log\service.log*` (при «Не хранить» — строки этого запуска из памяти), старые первыми, до 6 МиБ (больше — последние, первая строка — сколько не вошло) |
 | `log.retention` | `days` — `log_retention_days` приложения: `0`, `1`, `3`, `7`, `14`, `30` | `days` — срок, который журнал службы применяет теперь, `changed` — изменился ли он. Служба хранит срок в `state\log_retention.bin` и применяет сама (docs/07, «Служба Windows»); другое значение — `ipc_frame_invalid` |
 | `feed.start` | `feed` — лента native-v1 из упаковки входа через бота (base64, байты как подписаны), `expires` — срок упаковки (секунды Unix), `sig` — подпись панели Ed25519 (base64url) | `feedResult` принятой ленты. Подпись — над `tayra-start-feed-v1\n<адрес ленты устройства у службы>\n<expires>\n<лента>`; служба проверяет её ключами своей сборки сама. Отказы: `start_feed_off` (ключей в сборке нет), `start_feed_invalid`, `start_feed_signature_invalid`, `start_feed_expired`, `feed_source_missing` (не было `device.set`) |
+| `boot.connect` | `enabled` — `vpn_connect_on_boot` приложения («Подключать VPN при включении компьютера», W3) | `enabled` — значение, которое служба хранит теперь, `changed` — изменилось ли оно; `problem` (необязательное) — запись службы была повреждена до этого вызова (причина), `recovered` — тогда служба брала последнюю исправную копию (иначе — «выключено»); вызов записал настройку заново (аудит D1, 03.11.2026). Служба хранит его в `state\boot_connect.bin` и при первом своём запуске после включения Windows подключает VPN сама по сохранённой ленте; интернет закрыт с запуска службы до подключения (`kill_switch: holding`, `boot_connect`), отказ его не снимает — повторы до подключения или `disconnect` (docs/08, «Подключение при включении компьютера») |
+| `update.check` | `channel` — `stable` или `beta` (настройка `update_channel`, W4) | Состояние обновления (`updateState`) сразу после начала проверки; итог — в `update.state`. Список `windows/versions.json`, его подпись, срок и откат служба проверяет сама (docs/08, «Обновление») |
+| `update.install` | `channel`, `version_code` — выпуск, который показала последняя проверка | Состояние после начала: служба скачивает установщик в свою папку, сверяет размер, SHA-256 и (где положено) Authenticode и тихо запускает его; другой выпуск — `update_not_available`. Адреса и пути по каналу не передаются |
+| `update.cancel` | — | Состояние; идёт загрузка — она отменяется, файл удаляется |
+| `update.state` | — | `phase` (`off`, `idle`, `checking`, `up_to_date`, `available`, `downloading`, `verifying`, `installing`), `channel`, `installed_code`, `release` (версия, номер сборки, дата, размер, SHA-256, `authenticode`, заметки; без адреса) или `null`, `received`, `from_mirror`, `error` (`code`, `message`) или `null`, `checked_at_ms`, `authenticode` (`required` или `if_signed`). Отказ не меняет фазу на «ошибку»: фаза — та, с которой действие началось |
 
 **Состояние службы** (`status` и событие `status`): `state` — `disconnected`, `connecting`, `probing`, `connected`,
 `reconnecting`, `disconnecting`, `failed`; `error_code` — код отказа (docs/05-errors.md); `connect_step` — `feed` или
 `servers`; `current` — ключ варианта «нода/id»; `connected_since_ms`; `kill_switch` — `off`, `on` (фильтры WFP стоят,
 туннель работает), `holding` (фильтры стоят без туннеля: интернет закрыт до подключения или «Отключить») и
-`kill_switch_reason` — `connection_lost`, `service_restarted`, `remove_failed`; `feed_source` — у службы есть адрес ленты;
+`kill_switch_reason` — `connection_lost`, `service_restarted`, `remove_failed`, `boot_connect` (интернет закрыт с
+включения компьютера до подключения: «Подключать VPN при включении компьютера», docs/08); `feed_source` — у службы есть адрес ленты;
 `variants` — входы ленты без адресов и ключей (`key`, `country`, `city`, `profile`, `profile_label`, `choice_place`,
 `choice_protocol`, `status`); `place_pinned`, `protocol_pinned` — в ленте выбраны место и протокол (не «Авто»);
 `feed_rev` — номер сохранённой ленты (растёт с новой лентой и при её удалении: интерфейс перечитывает `feed.state`);
@@ -85,7 +109,7 @@ Users — чтение и запись данных без `FILE_CREATE_PIPE_INS
 папки, запущенный с повышением (диагностика: `set-device`, `connect`, `disconnect`, `status`, `wg-key`, `clear-device`, `log`;
 docs/08, «Команды администратора»). **Владелец устройства** — пользователь Windows, который передал устройство
 (`device.set`): пока он есть, `connect`, `disconnect`, `device.set`, `device.clear`, `wg.key`, `device.id`,
-`feed.state`, `feed.refresh`, `log.read`, `log.retention`, `feed.start` другому пользователю отвечают `vpn_not_owner`,
+`feed.state`, `feed.refresh`, `log.read`, `log.retention`, `feed.start`, `boot.connect`, `update.*` другому пользователю отвечают `vpn_not_owner`,
 `hello` и `status` — всем; **исключение** (решение 01.11.2026): пока `kill_switch` — `holding` (VPN владельца оставил
 компьютер без интернета), другому пользователю можно `disconnect` — и только его, строкой журнала службы с номером
 сессии; команде администратора — всё (docs/08, «Владелец устройства и другие пользователи Windows»). Набор команд узкий:
@@ -100,6 +124,6 @@ docs/08, «Команды администратора»). **Владелец у
 `ipc_version_mismatch`, `ipc_client_rejected`, `ipc_hello_required`, `ipc_method_unknown`, `ipc_frame_invalid` (в том
 числе незнакомое поле в `params`), `ipc_frame_too_large`, `internal_error`, `vpn_not_owner` (устройство у другого
 пользователя Windows), `start_feed_off`, `start_feed_invalid`, `start_feed_signature_invalid`, `start_feed_expired`
-(`feed.start`); плюс коды ядра (`core/coreerr`) и службы (`core/service`: `feed_source_invalid`,
+(`feed.start`), коды обновления `update_*` (`update.*`, docs/05-errors.md, «Обновления Windows»); плюс коды ядра (`core/coreerr`) и службы (`core/service`: `feed_source_invalid`,
 `wg_key_store_failed`; `core/winsvc`: `device_id_unavailable`) тем же полем. Описание и что делать —
 `docs/05-errors.md`, «Служба Windows».

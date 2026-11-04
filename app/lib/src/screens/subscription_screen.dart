@@ -7,6 +7,7 @@ import 'package:tayra_api/tayra_api.dart';
 import '../../l10n/app_localizations.dart';
 import '../account/account_controller.dart';
 import '../app.dart';
+import '../theme/tayra_theme.dart';
 import '../widgets/common.dart';
 import 'devices_screen.dart';
 
@@ -71,6 +72,7 @@ class _SubscriptionScreenState extends State<SubscriptionScreen>
 
   Future<void> _load() async {
     final l = AppLocalizations.of(context);
+    if (mounted && _plansError != null) setState(() => _plansError = null);
     try {
       await a.refresh();
       if (mounted) setState(() => _error = null);
@@ -81,7 +83,12 @@ class _SubscriptionScreenState extends State<SubscriptionScreen>
     }
     try {
       final plans = await s.api.plans();
-      if (mounted) setState(() => _plans = plans);
+      if (mounted) {
+        setState(() {
+          _plans = plans;
+          _plansError = null;
+        });
+      }
     } on ApiException catch (e) {
       s.log.warn('plans not loaded: ${e.code}');
       if (mounted) setState(() => _plansError = l.subscriptionPlansUnavailable);
@@ -152,6 +159,104 @@ class _SubscriptionScreenState extends State<SubscriptionScreen>
     ].join(' · ');
   }
 
+  /// Текущий оплаченный период (`state: current` панели) — для названия тарифа и полосы остатка.
+  PeriodRow? _current(SubscriptionView sub) =>
+      sub.periods.where((p) => p.state == 'current').firstOrNull;
+
+  /// «Осталось N дней» до конца подписки (округление вверх: 2,1 дня — «3 дня»); меньше суток — «меньше суток».
+  String _left(AppLocalizations l, DateTime until) {
+    final left = until.difference(DateTime.now());
+    if (left.inHours < 24) return l.subscriptionLessThanDay;
+    final days = (left.inMinutes / (24 * 60)).ceil();
+    return l.subscriptionDaysLeft(days);
+  }
+
+  /// Сводка наверху: состояние, сколько осталось, полоса остатка текущего периода, тариф и устройства.
+  Widget _summary(AppLocalizations l, SubscriptionView sub) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final until = sub.expiresAt;
+    final live =
+        until != null &&
+        until.isAfter(DateTime.now()) &&
+        (sub.status == SubscriptionView.statusActive ||
+            sub.status == SubscriptionView.statusTrial);
+    final current = _current(sub);
+    double? share;
+    if (live && current != null) {
+      // Полоса — остаток текущего периода (следующие оплаченные периоды — в списке ниже).
+      final total = current.endsAt.difference(current.startsAt).inSeconds;
+      final rest = current.endsAt.difference(DateTime.now()).inSeconds;
+      share = total <= 0 ? null : (rest / total).clamp(0.0, 1.0);
+    }
+    return Card(
+      key: const Key('subscription-summary'),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  live ? Icons.verified_outlined : Icons.error_outline,
+                  color: live ? accentText(scheme) : scheme.error,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _status(l, sub),
+                    key: const Key('subscription-status'),
+                    style: theme.textTheme.titleMedium,
+                  ),
+                ),
+              ],
+            ),
+            if (live) ...[
+              const SizedBox(height: 12),
+              Text(
+                _left(l, until),
+                key: const Key('subscription-left'),
+                style: theme.textTheme.headlineSmall?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              if (share != null) ...[
+                const SizedBox(height: 8),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(4),
+                  child: LinearProgressIndicator(value: share, minHeight: 6),
+                ),
+              ],
+            ],
+            if (current != null) ...[
+              const SizedBox(height: 12),
+              Text(
+                l.subscriptionCurrentPlan(_periodPlan(l, current.plan)),
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+            // Лишние устройства занимают места: список — рядом, там их можно удалить.
+            if (sub.plan case final plan?)
+              ListTile(
+                key: const Key('open-devices'),
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.devices_outlined),
+                title: Text(
+                  l.subscriptionDevices(sub.devicesUsed, plan.devices),
+                ),
+                subtitle: Text(l.subscriptionDevicesManage),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: _openDevices,
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
   void _openDevices() => Navigator.of(
     context,
   ).push(MaterialPageRoute<void>(builder: (_) => DevicesScreen(services: s)));
@@ -194,23 +299,7 @@ class _SubscriptionScreenState extends State<SubscriptionScreen>
                 if (sub == null && _error == null)
                   const Center(child: CircularProgressIndicator()),
                 if (sub != null) ...[
-                  Text(
-                    _status(l, sub),
-                    key: const Key('subscription-status'),
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                  // Лишние устройства занимают места: список — рядом, там их можно удалить.
-                  if (sub.plan case final plan?)
-                    ListTile(
-                      key: const Key('open-devices'),
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(
-                        l.subscriptionDevices(sub.devicesUsed, plan.devices),
-                      ),
-                      subtitle: Text(l.subscriptionDevicesManage),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: _openDevices,
-                    ),
+                  _summary(l, sub),
                   if (sub.vpnBlocked)
                     NoticeCard(text: l.errorsVpnSuspended, critical: true),
                   if (sub.periods.isNotEmpty) ...[
@@ -235,6 +324,9 @@ class _SubscriptionScreenState extends State<SubscriptionScreen>
                   Text(
                     l.subscriptionNoAutorenew,
                     key: const Key('no-autorenew'),
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
                   ),
                 ],
                 const SizedBox(height: 24),
@@ -246,11 +338,30 @@ class _SubscriptionScreenState extends State<SubscriptionScreen>
                   l.subscriptionPayHint,
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
+                const SizedBox(height: 8),
+                // Тарифы грузятся (через VPN ответ панели может идти до 20 с на адрес) — видно, что идёт загрузка.
+                if (_plans == null && _plansError == null)
+                  const Padding(
+                    key: Key('plans-loading'),
+                    padding: EdgeInsets.all(16),
+                    child: Center(child: CircularProgressIndicator()),
+                  ),
                 if (_plansError != null) ...[
                   ErrorText(_plansError!),
-                  OutlinedButton(
-                    onPressed: () => openCabinet(context, s, next: '/plans'),
-                    child: Text(l.actionOpenCabinet),
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      FilledButton.tonal(
+                        key: const Key('plans-retry'),
+                        onPressed: () => unawaited(_load()),
+                        child: Text(l.actionRetry),
+                      ),
+                      OutlinedButton(
+                        onPressed: () =>
+                            openCabinet(context, s, next: '/plans'),
+                        child: Text(l.actionOpenCabinet),
+                      ),
+                    ],
                   ),
                 ],
                 for (final p in _plans ?? const <Plan>[])

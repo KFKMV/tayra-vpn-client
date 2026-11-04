@@ -48,6 +48,10 @@ const (
 	EngineStartFailed = "engine_start_failed"
 	// ProbeFailed — замер варианта реальным HTTP-запросом через туннель не прошёл.
 	ProbeFailed = "probe_failed"
+	// SystemPathFailed — служба Windows: вход ответил на замер, но путь системы через TUN — нет (DNS адаптера TUN или
+	// HTTP сокетом без привязки, как у программы пользователя; tunnel.SystemProbe): «подключено» не показывается, автомат
+	// пробует следующий вариант.
+	SystemPathFailed = "system_path_failed"
 	// TunnelClosed — туннель уже остановлен.
 	TunnelClosed = "tunnel_closed"
 	// InternalError — паника внутри ядра, перехваченная на границе gomobile (текст — место и стек без адресов).

@@ -16,16 +16,53 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 )
 
 // ProtocolVersion — версия протокола канала. Интерфейс и служба одной сборки говорят на одной версии; другая версия в
 // hello — отказ ipc_version_mismatch (contract/ipc/README.md, «Версии»).
 const ProtocolVersion = 1
 
-// MaxFrame — предел тела кадра: 16 МиБ. Больше — ipc_frame_too_large, соединение закрывается (иначе один кадр занял
-// бы память службы без предела). Самое большое, что идёт по каналу, — журнал службы (log.read, до LogReadMax) и лента
-// native-v1 (feed.state: сотни КиБ, до service.FeedMaxBytes в base64).
-const MaxFrame = 16 << 20
+// Пределы кадров (contract/ipc/README.md, «Кадр»; внешний аудит 03.11.2026). Канал открыт локальным интерактивным
+// пользователям (PipeSDDL), а кто на том конце, служба узнаёт только после первого чтения: поэтому до проверки клиента
+// служба читает лишь 4 байта заголовка, а тело запроса никогда не бывает больше нужного методу. Большой предел — только
+// у кадров службы (ответы с журналом и лентой), их читает интерфейс.
+const (
+	// MaxFrame — предел кадра службы (ответ, событие): 16 МиБ. Самое большое — журнал службы (log.read, до LogReadMax) и
+	// лента native-v1 (feed.state: сотни КиБ, до service.FeedMaxBytes в base64). Запросы клиента так велики не бывают
+	// (MaxRequestFrameFor).
+	MaxFrame = 16 << 20
+	// MaxHelloFrame — предел первого кадра (hello: версия и сборка, меньше 200 байт): 4 КиБ. Заголовок длиннее — отказ
+	// ipc_frame_too_large после проверки клиента, тело не читается.
+	MaxHelloFrame = 4 << 10
+	// MaxRequestFrame — предел запроса после hello для всех методов, кроме feed.start: 16 КиБ (самый длинный —
+	// device.set с адресом ленты, сотни байт).
+	MaxRequestFrame = 16 << 10
+	// MaxStartFeedFrame — предел запроса feed.start: 12 МиБ — лента до service.FeedMaxBytes (8 МиБ) в base64 (≈10,7 МиБ)
+	// с подписью и сроком (TestStartFeedFrameFitsFeed).
+	MaxStartFeedFrame = 12 << 20
+	// RequestBudget — сколько памяти все соединения обоих каналов вместе держат под тела запросов (от чтения тела до
+	// ответа): 16 МиБ. Не хватает — ipc_frame_too_large («no memory for the request now») и закрытие соединения: тело
+	// не читается. Без общего предела 32 соединения (maxConns на два канала) заняли бы 32 × предел кадра.
+	RequestBudget = 16 << 20
+	// FrameBodyTimeout — за сколько должно прийти тело кадра после заголовка: 10 с (локальный канал передаёт 12 МиБ за
+	// доли секунды). Дольше — соединение закрывается, память бюджета освобождается: клиент, который объявил длину и
+	// не шлёт тело, не держит бюджет.
+	FrameBodyTimeout = 10 * time.Second
+)
+
+// MaxRequestFrameFor — предел запроса метода method: hello — MaxHelloFrame, feed.start — MaxStartFeedFrame, остальные
+// (и незнакомые) — MaxRequestFrame.
+func MaxRequestFrameFor(method string) int {
+	switch method {
+	case MethodHello:
+		return MaxHelloFrame
+	case MethodFeedStart:
+		return MaxStartFeedFrame
+	default:
+		return MaxRequestFrame
+	}
+}
 
 // Имена каналов: команды (запрос — ответ) и события (служба → интерфейс).
 const (
@@ -66,11 +103,16 @@ const (
 	// MethodFeedStart — стартовая лента из упаковки входа через бота, подписанная панелью (startfeed.go): служба
 	// проверяет подпись ключом из сборки сама и только тогда сохраняет ленту как свою.
 	MethodFeedStart = "feed.start"
+	// MethodBootConnect — «Подключать VPN при включении компьютера» ({"enabled": true}, vpn_connect_on_boot приложения):
+	// служба хранит её в state\boot_connect и подключает VPN сама при первом своём запуске после включения Windows
+	// (bootconnect.go).
+	MethodBootConnect = "boot.connect"
 )
 
 // Methods — все методы протокола этой версии (сверяет TestContractMatchesCode).
 var Methods = []string{MethodHello, MethodStatus, MethodConnect, MethodDisconnect, MethodDeviceSet, MethodDeviceClear, MethodWGKey,
-	MethodDeviceID, MethodFeedState, MethodFeedRefresh, MethodLogRead, MethodLogRetention, MethodFeedStart}
+	MethodDeviceID, MethodFeedState, MethodFeedRefresh, MethodLogRead, MethodLogRetention, MethodFeedStart, MethodBootConnect,
+	MethodUpdateCheck, MethodUpdateInstall, MethodUpdateCancel, MethodUpdateState}
 
 // DeviceSetParams — параметры device.set.
 type DeviceSetParams struct {
@@ -94,7 +136,7 @@ type LogResult struct {
 }
 
 // LogReadMax — предел ответа log.read: весь журнал с прежними файлами (DefaultLogMaxBytes × (DefaultLogKeep + 1) = 4
-// МиБ) с запасом под JSON, в пределах кадра MaxFrame.
+// МиБ) с запасом под JSON, в пределах кадра службы MaxFrame.
 const LogReadMax = 6 << 20
 
 // События канала events.
@@ -120,7 +162,8 @@ const (
 	CodeMethodUnknown = "ipc_method_unknown"
 	// CodeFrameInvalid — кадр не JSON нужной формы (нет id или method, лишние поля, params не того вида).
 	CodeFrameInvalid = "ipc_frame_invalid"
-	// CodeFrameTooLarge — длина кадра больше MaxFrame или 0.
+	// CodeFrameTooLarge — длина кадра 0 или больше предела (MaxFrame у кадра службы, MaxHelloFrame у первого,
+	// MaxRequestFrameFor у запроса), или памяти под тело сейчас нет (RequestBudget).
 	CodeFrameTooLarge = "ipc_frame_too_large"
 	// CodeInternal — паника или ошибка без кода в обработчике метода службы (место — в журнале службы).
 	CodeInternal = "internal_error"
@@ -131,9 +174,9 @@ const (
 
 // ErrorCodes — все коды, которые служба отдаёт в error.code (сверяет TestContractMatchesCode). Коды ядра
 // (coreerr) приходят тем же полем и описаны в docs/05-errors.md, «Ядро».
-var ErrorCodes = []string{CodeVersionMismatch, CodeClientRejected, CodeHelloRequired, CodeMethodUnknown,
+var ErrorCodes = append([]string{CodeVersionMismatch, CodeClientRejected, CodeHelloRequired, CodeMethodUnknown,
 	CodeFrameInvalid, CodeFrameTooLarge, CodeInternal, CodeNotOwner, CodeStartFeedOff, CodeStartFeedInvalid,
-	CodeStartFeedSignature, CodeStartFeedExpired}
+	CodeStartFeedSignature, CodeStartFeedExpired}, UpdateCodes...)
 
 // Request — запрос интерфейса: id — его номер (ответ несёт тот же), method — метод, params — объект параметров или
 // его нет.
@@ -184,8 +227,8 @@ type HelloResult struct {
 	Build string `json:"build"`
 	// Core — версия tayra-core (coreinfo.Version).
 	Core string `json:"core"`
-	// Signed — сборка подписана и служба проверяет издателя клиента (WinVerifyTrust). До OV-сертификата — false
-	// (журнал: «unsigned build: publisher not checked»).
+	// Signed — сборка подписана (SigningMode, signing.go) и служба проверяет издателя клиента (WinVerifyTrust). До
+	// OV-сертификата — false (журнал: «unsigned build: publisher not checked»).
 	Signed bool `json:"signed"`
 }
 
@@ -203,20 +246,44 @@ func WriteFrame(w io.Writer, body []byte) error {
 	return nil
 }
 
-// ReadFrame — тело следующего кадра. Длина 0 или больше MaxFrame — *Error с CodeFrameTooLarge (тело не читается:
-// соединение после этого закрывается). Конец потока до заголовка — io.EOF; посреди кадра — io.ErrUnexpectedEOF.
+// ReadFrame — тело следующего кадра службы (ответ, событие) до MaxFrame: так читают ответы клиенты (команда
+// администратора, тесты). Длина 0 или больше MaxFrame — *Error с CodeFrameTooLarge (тело не читается). Конец потока
+// до заголовка — io.EOF; посреди кадра — io.ErrUnexpectedEOF. Служба читает запросы по частям — ReadFrameHeader и
+// ReadFrameBody, с пределом метода и общим бюджетом (Server).
 func ReadFrame(r io.Reader) ([]byte, error) {
+	n, err := ReadFrameHeader(r)
+	if err != nil {
+		return nil, err
+	}
+	if err := CheckFrameLength(n, MaxFrame); err != nil {
+		return nil, err
+	}
+	return ReadFrameBody(r, n)
+}
+
+// ReadFrameHeader — длина тела из 4 байт заголовка, без проверки предела (её делает CheckFrameLength: служба сначала
+// проверяет клиента, потом длину). Память под тело здесь не берётся. Конец потока до заголовка — io.EOF.
+func ReadFrameHeader(r io.Reader) (int, error) {
 	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		if errors.Is(err, io.EOF) {
-			return nil, io.EOF
+			return 0, io.EOF
 		}
-		return nil, fmt.Errorf("read frame header: %w", err)
+		return 0, fmt.Errorf("read frame header: %w", err)
 	}
-	n := binary.LittleEndian.Uint32(hdr[:])
-	if n == 0 || n > MaxFrame {
-		return nil, errorf(CodeFrameTooLarge, "frame of %d bytes (limit %d)", n, MaxFrame)
+	return int(binary.LittleEndian.Uint32(hdr[:])), nil
+}
+
+// CheckFrameLength — длина n от 1 до limit, иначе *Error с CodeFrameTooLarge.
+func CheckFrameLength(n, limit int) error {
+	if n == 0 || n > limit {
+		return errorf(CodeFrameTooLarge, "frame of %d bytes (limit %d)", n, limit)
 	}
+	return nil
+}
+
+// ReadFrameBody — тело кадра длины n (уже проверенной CheckFrameLength). Обрыв — io.ErrUnexpectedEOF.
+func ReadFrameBody(r io.Reader, n int) ([]byte, error) {
 	body := make([]byte, n)
 	if _, err := io.ReadFull(r, body); err != nil {
 		if errors.Is(err, io.EOF) {

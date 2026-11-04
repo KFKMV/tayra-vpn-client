@@ -3,11 +3,12 @@ package com.tayravpn.app.vpn
 /**
  * Очистка текста для журнала службы (правила проекта, «Безопасность и приватность»): те же правила и метки, что у
  * redact.Line ядра (core/redact/redact.go) — адреса IPv4 и IPv6, URL, имена хостов, UUID, ключи и пароли заменяются
- * метками «[ip]», «[url]», «[host]», «[uuid]», «[secret]». Через неё проходят сообщения исключений, которые служба
+ * метками «[ip]», «[url]», «[host]», «[email]», «[uuid]», «[secret]». Через неё проходят сообщения исключений, которые служба
  * пишет в журнал: в тексте IOException бывает адрес («failed to connect to sub.example.org/192.0.2.1»), а причина
  * (EPERM, ENONET, ECONNREFUSED) нужна поддержке. Перед выгрузкой интерфейс чистит журнал ещё раз (redact.dart).
  *
- * Правила меняются вместе с core/redact (тесты — RedactTest.kt на тех же примерах, что redact_test.go).
+ * Правила меняются вместе с core/redact и redact.dart: общие примеры — contract/redact/redact_cases.json (их читают
+ * RedactTest.kt, redact_test.go и redact_test.dart).
  */
 object Redact {
     private val uuid = Regex("(?i)\\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\b")
@@ -22,17 +23,35 @@ object Redact {
     private val ipv6Candidate = Regex(
         "(?i)\\[[0-9a-f:.]*:[0-9a-f:.]*(?:%[0-9a-z_.-]+)?\\]|[0-9a-f:.]*:[0-9a-f:.]*(?:%[0-9a-z_.-]+)?",
     )
-    private val host = Regex("(?i)\\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}\\b")
+
+    // Имя хоста (группа 1, как hostRe ядра): метки через точку — буквы любого алфавита, цифры, «_», дефис не по краям — и
+    // последняя метка из букв или punycode, в любом регистре; затем не буква, не цифра и не «_» или конец текста.
+    private const val HOST_LABEL = "[\\p{L}\\p{N}_](?:[\\p{L}\\p{N}_-]{0,61}[\\p{L}\\p{N}_])?"
+    private val host = Regex("(?i)((?:$HOST_LABEL\\.)+(?:xn--[a-z0-9-]{1,59}|\\p{L}{2,63}))(?:[^\\p{L}\\p{N}_]|$)")
+
+    // Почта (как у панели и ядра).
+    private val email = Regex("[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,}")
 
     // Кандидат в ключ или пароль: base64 (стандартный и URL) или hex от 16 знаков; заменяется, только если похож на
     // случайный (как randomLooking ядра).
     private val secret = Regex("[A-Za-z0-9+/_-]{16,}={0,2}")
 
+    // Имя класса исключения или ошибки из одних букв (UnknownHostException, OutOfMemoryError) — не секрет (как
+    // errorClassName ядра): иначе в стеке «java.net.UnknownHostException» становилось «[host].[secret]».
+    private val errorClassName = Regex("^[A-Za-z]+(?:Exception|Error)$")
+
+    // Путь из коротких частей строчными («/data/user/0/com») — не секрет (как pathLike ядра).
+    private val pathLike = Regex("^/?[a-z0-9_-]{1,24}(?:/[a-z0-9_-]{1,24})+/?$")
+
     /** Строка без адресов, имён хостов, UUID и секретов (порядок правил — как у redact.Line). */
     fun line(input: String): String {
         var s = uuid.replace(input, "[uuid]")
         s = url.replace(s, "[url]")
-        s = secret.replace(s) { m -> if (randomLooking(m.value)) "[secret]" else m.value }
+        s = email.replace(s, "[email]")
+        s = secret.replace(s) { m ->
+            val v = m.value
+            if (randomLooking(v) && !errorClassName.matches(v) && !pathLike.matches(v)) "[secret]" else v
+        }
         s = ipv6(s)
         s = ipv4.replace(s, "[ip]")
         return hosts(s)
@@ -113,37 +132,77 @@ object Redact {
         return digit || upper && lower
     }
 
-    /** Имена хостов — меткой, кроме имён типов и вызовов («*proxyman.InboundConfig», «conf.Build(», «java.io.IOException»). */
+    /**
+     * Имена хостов — меткой «[host]». Политика одна у панели (VPN-system internal/clientreports, keepHost), ядра (hosts в
+     * core/redact) и выгрузки журнала (redact.dart); общие примеры — contract/redact/redact_cases.json (копия примеров
+     * панели). Имя — метки через точку (буквы любого алфавита, цифры, «_», дефис) с последней меткой из букв или
+     * punycode, в любом регистре: DNS регистр не различает. Остаётся только то, что узнаётся по виду строки
+     * ([keepHost]). Прежнее правило «последняя часть похожа на имя типа» оставляло «edge.example.CoM» (аудит 03.11.2026).
+     */
     private fun hosts(s: String): String {
+        val matches = host.findAll(s).toList()
+        if (matches.isEmpty()) return s
+        val code = codeRefs.flatMap { re -> re.findAll(s).map { it.groups[1]!!.range.first to it.range.last + 1 }.toList() }
         val b = StringBuilder()
         var last = 0
-        for (m in host.findAll(s)) {
-            if (codeName(s, m.range.first, m.range.last + 1)) continue
-            b.append(s, last, m.range.first).append("[host]")
-            last = m.range.last + 1
+        for (m in matches) {
+            val g = m.groups[1]!!.range
+            val i = g.first
+            val j = g.last + 1
+            if (keepHost(s, i, j, code)) continue
+            b.append(s, last, i).append("[host]")
+            last = j
         }
         if (last == 0) return s
         return b.append(s, last, s.length).toString()
     }
 
-    private fun codeName(s: String, start: Int, end: Int): Boolean {
-        if (start > 0 && s[start - 1] == '*') return true
-        if (end < s.length && s[end] == '(') return true
-        val name = s.substring(start, end)
-        return typeName(name.substring(name.lastIndexOf('.') + 1))
+    /** Имя функции в трассировке Go: путь пакета, (*Тип). и метод (с замыканиями .func1 и параметрами [...]). */
+    private const val GO_FUNC = "(?:[\\w.~-]+/)*[\\w.~-]+?\\.(?:\\(\\*?[\\w.\\[\\], ]+\\)\\.)?[\\w.\\[\\]{},$-]+"
+
+    /** Места текста, где имена через точку — код, а не хосты (как у панели и ядра): от начала группы 1 до конца. */
+    private val codeRefs = listOf(
+        // Трассировка Java/Kotlin: at <класс.метод>(<файл>:<строка>), «Unknown Source», «Native Method», «SourceFile».
+        Regex(
+            "(?m)(?:^|[ \\t])at ([\\w$./<>-]+\\((?:[\\w$.-]+\\.(?:java|kt|kts|scala|groovy)(?::\\d+)?|" +
+                "Unknown Source(?::\\d+)?|Native Method|SourceFile(?::\\d+)?)\\))",
+        ),
+        // Трассировка Go: функция с аргументами во всю строку.
+        Regex("(?m)^[ \\t]*($GO_FUNC\\((?:(?:0x|\\{|\\.\\.\\.)[^()\\n]*)?\\))[ \\t]*$"),
+        // Трассировка Go: где запущена горутина.
+        Regex("(?m)^[ \\t]*created by ($GO_FUNC(?:[ \\t]+in goroutine [0-9]+)?)[ \\t]*$"),
+        // Путь к файлу: «/», «~/», «./», «../» или «C:\» в начале (не «//» — это адрес без схемы).
+        Regex("(?:^|[\\s\"'(=\\[,])((?:~|\\.{1,2})?/[\\w.@+~\\\\:-][\\w.@+~/\\\\:-]*|[A-Za-z]:\\\\[\\w.@+~/\\\\:-]*)"),
+    )
+
+    /** Имя исключения или ошибки: пакет строчными, тип с окончанием Exception или Error — зон DNS с ними нет. */
+    private val throwable = Regex("^(?:[a-z][a-z0-9_]*\\.)+(?:[A-Z][\\w$]*)?(?:Exception|Error)$")
+
+    /** Разделяемая библиотека (libbox.so): .so — и зона Сомали, поэтому только с lib в начале. */
+    private val sharedLib = Regex("(?i)^lib[\\w+-]*\\.so$")
+
+    /** Последняя часть имени файла (как FileExtensions панели); .so и .zip — настоящие зоны DNS, их здесь нет. */
+    private val fileExtensions = setOf(
+        "apk", "conf", "dart", "dat", "db", "go", "gz", "java", "js", "json", "kt", "kts", "log", "toml", "txt", "xml",
+        "yaml", "yml",
+    )
+
+    /** Не хост: внутри места кода, поле настроек после индекса, библиотека, имя исключения или файл. */
+    private fun keepHost(s: String, i: Int, j: Int, code: List<Pair<Int, Int>>): Boolean {
+        if (code.any { (a, b) -> a <= i && j <= b } || afterIndex(s, i) || sharedLib.matches(s.substring(i, j))) return true
+        // Вложенный тип (Foo$BarException) — имя до конца идентификатора.
+        var k = j
+        while (k < s.length && (wordChar(s[k]) || s[k] == '$')) k++
+        if (throwable.matches(s.substring(i, k))) return true
+        val name = s.substring(i, j).lowercase()
+        return name.substring(name.lastIndexOf('.') + 1) in fileExtensions
     }
 
-    /** Последняя часть похожа на имя типа, а не на зону (как typeName ядра). */
-    private fun typeName(tld: String): Boolean {
-        if (tld.length < 2 || tld[0] !in 'A'..'Z') return false
-        var lower = false
-        var upper = false
-        for (i in 1 until tld.length) {
-            when (tld[i]) {
-                in 'a'..'z' -> lower = true
-                in 'A'..'Z' -> upper = true
-            }
-        }
-        return lower && (upper || tld.length >= 5)
+    /** Имя сразу после индекса «[<цифры>].»: путь в настройках (outbounds[0].tls.server_name). */
+    private fun afterIndex(s: String, i: Int): Boolean {
+        if (i < 4 || s[i - 1] != '.' || s[i - 2] != ']') return false
+        var k = i - 3
+        while (k >= 0 && s[k] in '0'..'9') k--
+        return k >= 0 && k < i - 3 && s[k] == '['
     }
 }

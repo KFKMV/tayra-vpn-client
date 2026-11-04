@@ -125,6 +125,10 @@ void main() {
     final s = _schema();
     expect(s['x-protocol'], ipcProtocolVersion);
     expect(s['x-max-frame'], ipcMaxFrame);
+    expect(s['x-max-hello-frame'], ipcMaxHelloFrame);
+    expect(s['x-max-request-frame'], ipcMaxRequestFrame);
+    expect(s['x-max-request-frame-by-method'], ipcMaxRequestFrameByMethod);
+    expect(s['x-request-budget'], ipcRequestBudget);
     expect(s['x-pipes'], {'cmd': ipcCmdPipe, 'events': ipcEventsPipe});
     expect(_enum('method'), [...ipcMethods]..sort());
     expect(_enum('eventName'), [...ipcEvents]..sort());
@@ -161,6 +165,33 @@ void main() {
       ),
     );
     expect(ipcRequest(2, 'status'), {'id': 2, 'method': 'status'});
+  });
+
+  // Пределы запросов — те же, что у службы (core/winsvc, MaxRequestFrameFor): больше — отказ до отправки.
+  test('request limits: hello 4 KiB, commands 16 KiB, feed.start 12 MiB', () {
+    final tooLarge = throwsA(
+      isA<IpcError>().having((e) => e.code, 'code', 'ipc_frame_too_large'),
+    );
+    expect(
+      () => encodeFrame(helloRequest(1, 'b' * ipcMaxHelloFrame)),
+      tooLarge,
+    );
+    expect(
+      () => encodeFrame(
+        ipcRequest(2, 'device.set', {'feed_url': 'x' * ipcMaxRequestFrame}),
+      ),
+      tooLarge,
+    );
+    final feed = 'a' * (1 << 20);
+    expect(
+      encodeFrame(ipcRequest(2, 'feed.start', {'feed': feed})).length,
+      greaterThan(1 << 20),
+    );
+    expect(
+      () =>
+          encodeFrame(ipcRequest(2, 'feed.start', {'feed': 'a' * (12 << 20)})),
+      tooLarge,
+    );
   });
 
   test(
@@ -358,6 +389,18 @@ void main() {
     expect(s.action, ManualAction.pickPlaceAuto);
     expect(s.hold?.reason, killSwitchHoldReason);
     expect(s.hold?.mode, 'blocked');
+    expect(isKillSwitchHold(s.hold), isTrue);
+    // Интернет закрыт с включения компьютера (решение 03.11.2026): своя причина — свой текст и предупреждение всегда.
+    final boot = vpnStatusFromService({
+      ..._status,
+      'state': 'failed',
+      'error_code': 'network_unavailable',
+      'kill_switch': 'holding',
+      'kill_switch_reason': 'boot_connect',
+    });
+    expect(boot.hold?.reason, killSwitchBootHoldReason);
+    expect(boot.hold?.mode, 'blocked');
+    expect(isKillSwitchHold(boot.hold), isTrue);
     expect(s.placePinned, isTrue);
     expect(s.variants.single.node, 'de-1');
     final c = vpnStatusFromService({
@@ -457,11 +500,46 @@ void main() {
     );
   });
 
-  test('bridge: log retention goes to the service (log.retention), again when this user becomes the owner', () async {
+  test('bridge: the service found its connect-at-start record damaged (audit D1): warning line and the problem for the screens', () async {
+    final t = _FakeTransport({
+      'log.retention': {'days': 0, 'changed': false},
+      'boot.connect': {
+        'enabled': true,
+        'changed': false,
+        'problem': 'the saved setting is damaged',
+        'recovered': true,
+      },
+    });
+    final log = AppLog();
+    final b = PipeVpnBridge(log: log, transport: t);
+    expect(b.bootConnectProblem.value, isNull);
+    await b.setServiceSettings(
+      ServiceSettings(
+        checksWhileAsleep: false,
+        logRetentionDays: 0,
+        blockNotice: false,
+        blockChecks: true,
+        alwaysOnPause: true,
+        connectOnBoot: true,
+      ),
+    );
+    final p = b.bootConnectProblem.value!;
+    expect(p.recovered, isTrue);
+    expect(p.reason, 'the saved setting is damaged');
+    expect(
+      log.entries.map((e) => e.message),
+      contains(
+        'vpn service: its connect-at-start record was damaged (the saved setting is damaged); it used the last good copy and has it written again now',
+      ),
+    );
+  });
+
+  test('bridge: log retention and connect at windows start go to the service (log.retention, boot.connect), again when this user becomes the owner', () async {
     final events = StreamController<Map<String, Object?>>();
     final t = _FakeTransport(
       {
         'log.retention': {'days': 7, 'changed': true},
+        'boot.connect': {'enabled': false, 'changed': false},
       },
       eventStreams: [events.stream],
     );
@@ -477,6 +555,8 @@ void main() {
     );
     await b.setServiceSettings(settings);
     expect(t.params['log.retention'], {'days': 7});
+    // «Подключать VPN при включении компьютера» (W3) — тем же путём (boot.connect).
+    expect(t.params['boot.connect'], {'enabled': false});
     final text = [for (final e in log.entries) e.message].join('\n');
     expect(text, contains('do not apply to the windows service'));
     expect(text, contains('vpn service log keeps lines for 7 day(s)'));
@@ -490,6 +570,7 @@ void main() {
     t.calls.clear();
     await b.setServiceSettings(settings);
     expect(t.calls, isNot(contains('log.retention')));
+    expect(t.calls, isNot(contains('boot.connect')));
     // Этот пользователь стал владельцем (вход) — срок уходит службе снова.
     events.add({
       'event': 'status',
@@ -497,6 +578,7 @@ void main() {
     });
     await pumpEventQueue();
     expect(t.calls, contains('log.retention'));
+    expect(t.calls, contains('boot.connect'));
     unawaited(sub.cancel());
     // Ответ не той формы — ipc_frame_invalid.
     final bad = PipeVpnBridge(

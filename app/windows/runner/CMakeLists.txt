@@ -9,8 +9,12 @@ project(runner LANGUAGES CXX)
 add_executable(${BINARY_NAME} WIN32
   "flutter_window.cpp"
   "main.cpp"
+  "tray_icon_render.cpp"
+  "ui_heartbeat.cpp"
   "utils.cpp"
   "win32_window.cpp"
+  "windows_shell.cpp"
+  "windows_shell_api.g.cpp"
   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
   "Runner.rc"
   "runner.exe.manifest"
@@ -34,6 +38,8 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")
 # dependencies here.
 target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app)
 target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib")
+# Трей и уведомления (Shell_NotifyIconW), реестр автозапуска (RegSetKeyValueW), значки (GDI) — windows_shell.cpp.
+target_link_libraries(${BINARY_NAME} PRIVATE "shell32.lib" "advapi32.lib" "gdi32.lib" "user32.lib")
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 
 # Run the Flutter tool portions of the build. This must not be removed.

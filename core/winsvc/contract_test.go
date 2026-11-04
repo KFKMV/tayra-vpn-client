@@ -16,10 +16,15 @@ import (
 
 // schema — contract/ipc/ipc-v1.schema.json (общая схема с интерфейсом, contract/ipc/README.md).
 type schema struct {
-	Protocol int               `json:"x-protocol"`
-	MaxFrame int               `json:"x-max-frame"`
-	Pipes    map[string]string `json:"x-pipes"`
-	Defs     map[string]struct {
+	Protocol int `json:"x-protocol"`
+	MaxFrame int `json:"x-max-frame"`
+	// Пределы запросов клиента (MaxHelloFrame, MaxRequestFrame, MaxRequestFrameFor, RequestBudget).
+	MaxHello   int               `json:"x-max-hello-frame"`
+	MaxRequest int               `json:"x-max-request-frame"`
+	ByMethod   map[string]int    `json:"x-max-request-frame-by-method"`
+	Budget     int               `json:"x-request-budget"`
+	Pipes      map[string]string `json:"x-pipes"`
+	Defs       map[string]struct {
 		Enum       []string                   `json:"enum"`
 		Required   []string                   `json:"required"`
 		Properties map[string]json.RawMessage `json:"properties"`
@@ -47,6 +52,22 @@ func TestContractMatchesCode(t *testing.T) {
 	if s.Protocol != ProtocolVersion || s.MaxFrame != MaxFrame {
 		t.Errorf("schema protocol %d, max frame %d; code %d, %d", s.Protocol, s.MaxFrame, ProtocolVersion, MaxFrame)
 	}
+	if s.MaxHello != MaxHelloFrame || s.MaxRequest != MaxRequestFrame || s.Budget != RequestBudget {
+		t.Errorf("schema hello %d, request %d, budget %d; code %d, %d, %d", s.MaxHello, s.MaxRequest, s.Budget,
+			MaxHelloFrame, MaxRequestFrame, RequestBudget)
+	}
+	for _, m := range Methods {
+		want := MaxRequestFrameFor(m)
+		got, ok := s.ByMethod[m]
+		switch {
+		case m == MethodHello:
+			// Предел hello — x-max-hello-frame.
+		case want != MaxRequestFrame && got != want:
+			t.Errorf("schema request limit of %s: %d, code %d", m, got, want)
+		case want == MaxRequestFrame && ok:
+			t.Errorf("schema has a request limit for %s (%d), code uses the common %d", m, got, MaxRequestFrame)
+		}
+	}
 	if s.Pipes["cmd"] != CmdPipe || s.Pipes["events"] != EventsPipe {
 		t.Errorf("schema pipes %v", s.Pipes)
 	}
@@ -61,6 +82,9 @@ func TestContractMatchesCode(t *testing.T) {
 		"deviceSetParams": DeviceSetParams{}, "wgKeyParams": WGKeyParams{}, "wgKeyResult": WGKeyResult{},
 		"deviceIdResult": DeviceIDResult{}, "feedResult": service.FeedView{}, "logResult": LogResult{},
 		"logRetentionParams": LogRetentionParams{}, "logRetentionResult": LogRetentionResult{}, "feedStartParams": FeedStartParams{},
+		"bootConnectParams": BootConnectParams{}, "bootConnectResult": BootConnectResult{},
+		"updateCheckParams": UpdateCheckParams{}, "updateInstallParams": UpdateInstallParams{}, "updateRelease": UpdateRelease{},
+		"updateState": UpdateState{},
 	} {
 		fields := jsonFields(reflect.TypeOf(v))
 		props := make([]string, 0, len(s.Defs[def].Properties))
@@ -71,10 +95,14 @@ func TestContractMatchesCode(t *testing.T) {
 			t.Errorf("%s: code fields %v, schema properties %v", def, sorted(fields), sorted(props))
 		}
 	}
-	for field, want := range map[string][]string{"state": service.States, "kill_switch": service.KillSwitches, "owner": OwnerRelations} {
+	for field, want := range map[string][]string{"state": service.States, "kill_switch": service.KillSwitches,
+		"kill_switch_reason": service.HoldReasons, "owner": OwnerRelations} {
 		if got := enumOf(t, s.Defs["status"].Properties[field]); !slices.Equal(sorted(got), sorted(want)) {
 			t.Errorf("status %s in the schema: %v, code %v", field, got, want)
 		}
+	}
+	if got := enumOf(t, s.Defs["updateState"].Properties["phase"]); !slices.Equal(sorted(got), sorted(UpdatePhases)) {
+		t.Errorf("update phases in the schema: %v, code %v", got, UpdatePhases)
 	}
 }
 

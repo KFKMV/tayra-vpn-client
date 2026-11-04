@@ -19,8 +19,11 @@ import 'src/licenses.dart';
 import 'src/log.dart';
 import 'src/platform/direct_http.dart';
 import 'src/platform/platform.dart';
+import 'src/platform/windows/main_thread_watch.dart';
 import 'src/platform/windows/pipe_vpn_bridge.dart';
 import 'src/platform/windows/windows_platform.dart';
+import 'src/platform/windows/windows_shell.dart';
+import 'src/platform/windows/windows_shell_api.g.dart';
 import 'src/reports/block_report_queue.dart';
 import 'src/session_store.dart';
 import 'src/settings/local_settings.dart';
@@ -56,19 +59,45 @@ Future<void> main() async {
     return;
   }
   _watchStalls(services);
+  if (services.platform.features.desktopShell) _startDesktop(services);
   runApp(TayraApp(services: services));
 }
 
-/// Зависания интерфейса — в журнал (docs/07, «Зависания интерфейса»): кадры, цикл событий Dart, главный поток Android;
+/// Windows: трей, закрытие окна в трей, автозапуск при входе в Windows и уведомления (platform/windows/windows_shell.dart;
+/// docs/08, «Трей, автозапуск и уведомления (W3)»). Отказ — строка `error` с местом: окно и VPN работают и без них.
+void _startDesktop(AppServices s) {
+  final shell = WindowsShell(
+    host: WindowsShellHostApi(),
+    vpn: s.vpn,
+    account: s.account,
+    settings: s.settings,
+    log: s.log,
+  );
+  s.desktop = shell;
+  unawaited(
+    shell
+        .start()
+        .then((_) {
+          shell.watchUpdates(s.updates);
+          if (s.platform case final WindowsPlatform w) {
+            shell.watchBootConnect(w.service);
+          }
+        })
+        .catchError(
+          (Object e, StackTrace st) =>
+              s.log.error('windows shell: start failed', e, st),
+        ),
+  );
+}
+
+/// Зависания интерфейса — в журнал (docs/07, «Зависания интерфейса»): кадры, цикл событий Dart, главный поток Android
+/// или Windows;
 /// последним событием — состояние и лента службы и обновление аккаунта (только названия).
 void _watchStalls(AppServices s) {
   final jank = JankWatch(log: s.log, screens: s.screens)..start();
   if (Platform.isWindows) {
-    // Слежение за главным потоком — мост Android (MainThreadWatch.kt); на Windows его нет (W3), кадры и цикл событий
-    // Dart JankWatch видит и так.
-    s.log.info(
-      'main thread stall watch: android only, on windows frames and the dart event loop are watched',
-    );
+    // Главный поток Windows — свой пульс раннера и изолят слежения (platform/windows/main_thread_watch.dart, W3).
+    unawaited(WindowsMainThreadWatch(s.log, jank).start());
   } else {
     unawaited(AndroidMainThreadStalls(jank, s.log).start());
   }
@@ -85,7 +114,8 @@ Future<AppServices> _startServices(AppLog log) async {
   final prefs = SharedPreferencesAsync();
   final settings = await LocalSettingsStore.open(
     PrefsSettingsBackend(prefs),
-    localSettingSpecs,
+    // Настройки Windows (трей, автозапуск, уведомления) — только на Windows.
+    localSettingSpecsFor(windows: Platform.isWindows),
     log,
   );
   // Срок хранения журнала интерфейса (`log_retention_days`): до этой строки действует только предел по числу записей.
@@ -129,9 +159,20 @@ Future<AppServices> _startServices(AppLog log) async {
   final vpn = VpnController(bridge, log);
   // Запасной путь мимо VPN (docs/07, «API мимо VPN»): только пока VPN поднят и путь включён в сборке
   // (`TAYRA_API_DIRECT_FALLBACK`). Без VPN запросы и так идут напрямую.
+  // На Windows этого пути нет: запрос мимо VPN — мост Android (DirectHttpHost, Network.openConnection), а на компьютере
+  // мимо туннеля пропускает только kill switch службы. Без этой проверки повтор шёл в несуществующий канал и давал
+  // «channel-error» (проверка владельца 03.11.2026); теперь — одна строка журнала при запуске.
+  final directAvailable = bridge is! PipeVpnBridge;
+  if (!directAvailable) {
+    log.info(
+      'api direct fallback: not available on windows (the request outside the vpn is an android bridge); '
+      'requests go through the tunnel only',
+    );
+  }
   final direct = DirectRoute(
     client: DirectNetworkClient(timeout: config.requestTimeout, log: log),
-    active: () => config.directFallback && vpnIsOn(vpn.value.state),
+    active: () =>
+        directAvailable && config.directFallback && vpnIsOn(vpn.value.state),
   );
   final api = TayraApi(
     endpoints: apiEndpoints,
@@ -184,6 +225,8 @@ Future<AppServices> _startServices(AppLog log) async {
       // Копия обновлений на панели (VPN-system docs/18): те же адреса, что у API, без влияния на их перебор.
       panelAddresses: apiEndpoints.ranked,
       direct: direct,
+      // Windows (W4): проверку, загрузку и запуск установщика делает служба TayraVpn (update.*).
+      service: bridge is PipeVpnBridge ? bridge : null,
     ),
     reports: BlockReportQueue(PrefsQueueStore(prefs), log),
     route: ApiRoute(api: api, vpn: vpn, account: account, log: log),
@@ -191,20 +234,15 @@ Future<AppServices> _startServices(AppLog log) async {
     sessionToken: token,
   );
   await vpn.start();
+  // Настройки службы (`vpn_checks_while_asleep`, `log_retention_days`, `vpn_connect_on_boot` и др.) — ей сейчас и при
+  // каждом изменении; подписка живёт, пока живёт приложение. Служба Windows берёт из них только `log_retention_days`
+  // (`log.retention`) и `vpn_connect_on_boot` (`boot.connect`), об остальных — строка журнала (PipeVpnBridge).
+  vpn.syncServiceSettings(settings);
   if (platform.features.serviceSettings) {
-    // Настройки службы (`vpn_checks_while_asleep`, `log_retention_days`) — ей сейчас и при каждом изменении; подписка
-    // живёт, пока живёт приложение.
-    vpn.syncServiceSettings(settings);
     // Старая запись Keystore — в фоне: первый кадр её не ждёт (ошибки она пишет в журнал сама).
     unawaited(_dropLegacyFeedCache(log));
-  } else {
-    // Windows: локальные настройки службы — все про службу Android (сон, уведомление, постоянная VPN, включение
-    // телефона); у службы Windows своих настроек пока нет (docs/08, «Интерфейс на Windows»). Ленты в хранилище
-    // интерфейса Windows не было никогда — старую запись чистить незачем.
-    log.info(
-      'vpn service settings: android only, the windows service has none yet; nothing is sent',
-    );
   }
+  // Windows: ленты в хранилище интерфейса не было никогда — старую запись чистить незачем.
   // Проверка обновлений — в фоне: запуск её не ждёт, отказ — код на экране и строка в журнале (VPN не затрагивается).
   unawaited(
     services.updates.start().catchError(
@@ -231,12 +269,13 @@ Future<AppServices> _startServices(AppLog log) async {
 /// в `GET /v1/config` (`min_client_versions.android` или `.windows`): сборка Windows не сравнивается с номером Android.
 final _platformName = Platform.isWindows ? 'Windows' : 'Android';
 
-/// Обновления по подписанному списку версий — APK Android (docs/07, «Обновления»). На Windows — подписанный updater и
-/// свой список версий (W4): до него обновления выключены явно, строкой журнала, а не ключами сборки.
+/// Обновления по подписанному списку версий — APK Android (docs/07, «Обновления»). На Windows список, ключи и
+/// резервное хранилище — у службы TayraVpn (её сборка, docs/08, «Обновление»): интерфейсу ключи не нужны.
 UpdateConfig _updateConfig(AppLog log) {
   if (Platform.isWindows) {
-    log.warn(
-      'update config: android apk updates are not for windows; windows updates come with the signed updater (W4)',
+    log.info(
+      'update config: windows updates are checked, downloaded and started by the TayraVpn service '
+      '(its release list keys and mirror; update.*)',
     );
     return UpdateConfig(keys: const [], mirror: null);
   }

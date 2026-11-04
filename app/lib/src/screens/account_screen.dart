@@ -8,12 +8,13 @@ import 'package:tayra_api/tayra_api.dart';
 import '../../l10n/app_localizations.dart';
 import '../account/account_controller.dart';
 import '../account/google_sign_in.dart';
+import '../account/loopback_sign_in.dart';
 import '../app.dart';
 import '../errors/error_text.dart';
 import '../widgets/common.dart';
 
 /// Аккаунт: почта, Telegram (привязка через бота) и Google (привязка через браузер с PKCE, ответ — App Link
-/// /app-return/google; отвязка), настройки аккаунта по `GET /v1/me/settings` (описания и действующие
+/// /app-return/google, на Windows — loopback приложения; отвязка), настройки аккаунта по `GET /v1/me/settings` (описания и действующие
 /// значения от панели), где выполнен вход, приглашения и удаление аккаунта.
 class AccountScreen extends StatefulWidget {
   const AccountScreen({super.key, required this.services});
@@ -30,6 +31,9 @@ class _AccountScreenState extends State<AccountScreen> {
   var _busy = false;
   StreamSubscription<GoogleReturn>? _googleSub;
 
+  /// Ожидание браузера на loopback (Windows, «Привязать Google»): уход с экрана его закрывает.
+  LoopbackListener? _loopback;
+
   AppServices get s => widget.services;
   AccountController get a => s.account;
 
@@ -42,6 +46,7 @@ class _AccountScreenState extends State<AccountScreen> {
 
   @override
   void dispose() {
+    _loopback?.cancel();
     unawaited(_googleSub?.cancel());
     super.dispose();
   }
@@ -116,7 +121,9 @@ class _AccountScreenState extends State<AccountScreen> {
   }
 
   /// «Привязать Google»: попытка привязки на панели и адрес Google в Custom Tab; ответ — App Link /app-return/google.
+  /// Без App Link (Windows) — возврат на loopback приложения ([_linkGoogleLoopback]).
   Future<void> _linkGoogle() async {
+    if (!s.platform.features.appLinks) return _linkGoogleLoopback();
     final l = AppLocalizations.of(context);
     final g = s.google.start(GooglePurpose.link);
     final ok = await runAction(context, () async {
@@ -133,6 +140,87 @@ class _AccountScreenState extends State<AccountScreen> {
     } else {
       s.google.cancel();
     }
+  }
+
+  /// «Привязать Google» на компьютере (решение 02.11.2026; docs/08, «Вход на Windows»): тот же путь, что вход через
+  /// Google на Windows (sign_in_screen.dart, `_googleLoopback`) — слушатель на `127.0.0.1` (один запрос, 10 мин), попытка
+  /// привязки с `redirect_uri` loopback, браузер приносит код итога и state, дальше — тот же обмен, что у App Link
+  /// ([_onGoogleReturn]). Отмена (уход с экрана) — строка журнала; остальные отказы — текст с кодом.
+  Future<void> _linkGoogleLoopback() async {
+    final l = AppLocalizations.of(context);
+    final LoopbackListener listener;
+    try {
+      listener = await LoopbackListener.open(
+        LoopbackPages(
+          lang: l.localeName,
+          done: l.signInLoopbackPageDone,
+          failed: l.signInLoopbackPageFailed,
+        ),
+      );
+    } on LoopbackError catch (e) {
+      _loopbackFailed(e);
+      return;
+    }
+    if (!mounted) {
+      listener.cancel();
+      return;
+    }
+    _loopback = listener;
+    final g = s.google.start(GooglePurpose.link);
+    final ok = await runAction(context, () async {
+      final start = await a.guard(
+        'POST /v1/me/google/link',
+        () => s.api.googleLinkStart(
+          challenge: g.challenge,
+          state: g.state,
+          redirectUri: listener.redirectUri,
+        ),
+      );
+      s.log.info(
+        'google link: opening Google in the browser, the answer comes back to the loopback of the app ($start)',
+      );
+      await s.platform.openInBrowser(start.url);
+      return true;
+    });
+    if (ok != true) {
+      listener.cancel();
+      _loopback = null;
+      s.google.cancel();
+      return;
+    }
+    s.showMessage(l.accountGoogleWaiting);
+    final Map<String, String> q;
+    try {
+      q = await listener.next();
+    } on LoopbackError catch (e) {
+      s.google.cancel();
+      _loopbackFailed(e);
+      return;
+    }
+    _loopback = null;
+    if (!mounted) return;
+    final result = q['google_result'];
+    await _onGoogleReturn(
+      result != null && result.isNotEmpty
+          ? GoogleReturn(result: result, state: q['google_state'])
+          : GoogleReturn(
+              error: q['google_error'] ?? LoopbackError.requestInvalid,
+            ),
+    );
+  }
+
+  /// Отказ возврата на loopback: отмена — строка журнала, остальное — текст с кодом.
+  void _loopbackFailed(LoopbackError e) {
+    _loopback = null;
+    if (e.code == LoopbackError.cancelled) {
+      s.log.info('google link: waiting for the browser is cancelled');
+      return;
+    }
+    s.log.warn('google link: ${e.code}: ${e.message}');
+    if (!mounted) return;
+    s.showMessage(
+      errorText(AppLocalizations.of(context), code: e.code, message: e.message),
+    );
   }
 
   Future<void> _onGoogleReturn(GoogleReturn r) async {
@@ -247,14 +335,12 @@ class _AccountScreenState extends State<AccountScreen> {
                           onPressed: _unlinkGoogle,
                           child: Text(l.actionUnlinkGoogle),
                         )
-                      // Привязка Google ждёт ответа ссылкой App Link: на Windows её нет (docs/08, «Вход на Windows»).
-                      : s.platform.features.appLinks
-                      ? TextButton(
+                      // Ответ привязки — App Link (Android) или loopback приложения (Windows, docs/08, «Вход на Windows»).
+                      : TextButton(
                           key: const Key('link-google'),
                           onPressed: _linkGoogle,
                           child: Text(l.actionLinkGoogle),
-                        )
-                      : null,
+                        ),
                 ),
             ],
             if (st != null) ...[

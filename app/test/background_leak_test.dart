@@ -30,11 +30,11 @@ Future<void> _open(WidgetTester tester, String key) async {
 
 void main() {
   for (final (lang, title, seven, one, off) in [
-    ('en', 'Keep the log', '7 days', '1 day', 'Do not keep'),
-    ('ru', 'Хранить журнал', '7 дней', '1 день', 'Не хранить'),
+    ('en', 'Log retention', '7 days', '1 day', 'Memory only'),
+    ('ru', 'Срок хранения журнала', '7 дней', '1 день', 'Только в памяти'),
   ]) {
     testWidgets(
-      'log retention ($lang): "do not keep" by default, chosen on the support screen and sent to the service',
+      'log retention ($lang): "memory only" by default, chosen on the support screen and sent to the service',
       (tester) async {
         final h = await _settings(tester, lang: lang);
         await _open(tester, 'open-support');
@@ -72,7 +72,7 @@ void main() {
       expect(find.text('Background work'), findsWidgets);
       expect(
         find.text(
-          'Battery optimization is on for Tayra: Android may delay or stop the VPN in the background.',
+          'Battery optimization is enabled. Android may delay checks or stop VPN in the background.',
         ),
         findsOneWidget,
       );
@@ -103,7 +103,7 @@ void main() {
         200,
       );
       await tester.pumpAndSettle();
-      expect(find.text('Check what blocks the connection'), findsOneWidget);
+      expect(find.text('Check why a connection is failing'), findsOneWidget);
       await tester.tap(find.byKey(const Key('vpn_block_checks')));
       await tester.pumpAndSettle();
       expect(h.services.settings.toggle('vpn_block_checks'), isFalse);
@@ -120,7 +120,7 @@ void main() {
       await _open(tester, 'open-background');
       expect(h.platform.systemScreens, isEmpty);
       expect(
-        find.textContaining('Android asks whether Tayra may run'),
+        find.textContaining('Android will ask whether Tayra may run'),
         findsOneWidget,
       );
       await tester.tap(find.byKey(const Key('battery-allow')));
@@ -148,7 +148,7 @@ void main() {
     expect(find.byKey(const Key('battery-allow')), findsNothing);
     expect(find.byKey(const Key('battery-power-save')), findsOneWidget);
     expect(
-      find.textContaining('Battery optimization is off for Tayra'),
+      find.textContaining('Battery optimization is disabled for Tayra'),
       findsOneWidget,
     );
   });
@@ -172,7 +172,7 @@ void main() {
       await tester.pumpAndSettle();
       await _open(tester, 'open-background');
       expect(find.textContaining('«Приложений в режиме сна»'), findsOneWidget);
-      expect(find.textContaining('Когда Вы нажмёте кнопку'), findsOneWidget);
+      expect(find.textContaining('Откроется системный запрос'), findsOneWidget);
       await tester.scrollUntilVisible(
         find.byKey(const Key('battery-open-settings')),
         200,

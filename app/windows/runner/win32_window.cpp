@@ -120,25 +120,42 @@ Win32Window::~Win32Window() {
   Destroy();
 }
 
-bool Win32Window::Create(const std::wstring& title,
-                         const Point& origin,
-                         const Size& size) {
+bool Win32Window::Create(const std::wstring& title, const Size& size) {
   Destroy();
 
   const wchar_t* window_class =
       WindowClassRegistrar::GetInstance()->GetWindowClass();
 
-  const POINT target_point = {static_cast<LONG>(origin.x),
-                              static_cast<LONG>(origin.y)};
-  HMONITOR monitor = MonitorFromPoint(target_point, MONITOR_DEFAULTTONEAREST);
+  // Монитор с указателем мыши. Если указатель узнать нельзя (сеанс без мыши), точка (0, 0) — она по определению
+  // на основном мониторе; меняется только место окна.
+  POINT cursor = {0, 0};
+  if (!::GetCursorPos(&cursor)) cursor = {0, 0};
+  HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
   UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
   double scale_factor = dpi / 96.0;
 
-  HWND window = CreateWindow(
-      window_class, title.c_str(), WS_OVERLAPPEDWINDOW,
-      Scale(origin.x, scale_factor), Scale(origin.y, scale_factor),
-      Scale(size.width, scale_factor), Scale(size.height, scale_factor),
-      nullptr, nullptr, GetModuleHandle(nullptr), this);
+  MONITORINFO info = {};
+  info.cbSize = sizeof(info);
+  int width = Scale(size.width, scale_factor);
+  int height = Scale(size.height, scale_factor);
+  int x = CW_USEDEFAULT;
+  int y = CW_USEDEFAULT;
+  if (::GetMonitorInfo(monitor, &info)) {
+    const RECT& work = info.rcWork;
+    const int work_width = work.right - work.left;
+    const int work_height = work.bottom - work.top;
+    // Окно не выходит за рабочую область: на маленьком экране — по её высоте и ширине.
+    if (width > work_width) width = work_width;
+    if (height > work_height) height = work_height;
+    x = work.left + (work_width - width) / 2;
+    y = work.top + (work_height - height) / 2;
+  }
+  // Без сведений о мониторе (GetMonitorInfo не ответил) место выбирает Windows (CW_USEDEFAULT) — окно всё равно на
+  // экране, а не в углу за его пределами.
+
+  HWND window = CreateWindow(window_class, title.c_str(), WS_OVERLAPPEDWINDOW,
+                             x, y, width, height, nullptr, nullptr,
+                             GetModuleHandle(nullptr), this);
 
   if (!window) {
     return false;

@@ -15,7 +15,6 @@ const serverErrorCodes = {
   'ai_support_message_invalid',
   'ai_support_off',
   'ai_support_unavailable',
-  'ai_support_user_off',
   'amneziawg_unavailable',
   'app_bootstrap_key_invalid',
   'app_bootstrap_no_servers',
@@ -197,8 +196,6 @@ String? serverErrorText(
       return l.errorsAiSupportOff;
     case 'ai_support_unavailable':
       return l.errorsAiSupportUnavailable;
-    case 'ai_support_user_off':
-      return l.errorsAiSupportUserOff;
     case 'amneziawg_unavailable':
       return l.errorsAmneziawgUnavailable;
     case 'app_bootstrap_key_invalid':

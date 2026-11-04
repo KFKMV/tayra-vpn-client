@@ -36,6 +36,9 @@ class PlatformFeatures {
     required this.serviceSettings,
     required this.switchLog,
     required this.probes,
+    required this.desktopShell,
+    required this.botDeviceModelName,
+    required this.hiddenDeviceSettings,
   });
 
   /// Для журнала: android, windows.
@@ -56,20 +59,24 @@ class PlatformFeatures {
   /// Оптимизация батареи и «Работа в фоне».
   final bool batterySettings;
 
-  /// Обновление APK по подписанному списку версий. На Windows — подписанный updater (W4).
+  /// Обновление APK по подписанному списку версий (и «Подключать VPN после обновления»). На Windows обновление делает
+  /// служба (W4, UpdateController.service), VPN после него она возвращает сама.
   final bool apkUpdates;
 
   /// «Проверка подключения» (частный DNS, локальная сеть и проверки службы Android). На Windows — в плане.
   final bool connectionCheck;
 
-  /// «Подключаться при включении телефона». На Windows — подключение при входе в Windows, в плане.
+  /// «Подключаться при включении телефона» (Android, BootReceiver) или «Подключать VPN при включении компьютера»
+  /// (Windows: служба TayraVpn сама при первом своём запуске после включения Windows, `boot.connect`).
   final bool connectOnBoot;
 
   /// Запасной путь «лента через интерфейс» (служба Android принимает ленту от интерфейса). Служба Windows ленту от
   /// интерфейса не принимает (docs/08, «Канал»).
   final bool feedHandover;
 
-  /// Настройки службы из локальных настроек (`vpn_checks_while_asleep` и др. — все про Android).
+  /// Служба Android: все настройки службы из локальных настроек действуют (`vpn_checks_while_asleep` и др.) и есть
+  /// старая запись ленты интерфейса (до 25.10.2026), которую нужно удалить. Служба Windows берёт из настроек только
+  /// `log_retention_days` и `vpn_connect_on_boot` (PipeVpnBridge.setServiceSettings), ленты у интерфейса не было.
   final bool serviceSettings;
 
   /// Журнал переключений службы («Авто» Android).
@@ -77,6 +84,21 @@ class PlatformFeatures {
 
   /// Замер протоколов места по запросу (панель протоколов, `probeAll`). Служба Windows замеряет только при подключении.
   final bool probes;
+
+  /// Оболочка компьютера (W3): трей, закрытие окна в трей, запуск при входе в Windows, уведомления Windows
+  /// (platform/windows/windows_shell.dart).
+  final bool desktopShell;
+
+  /// Устройство из упаковки входа через бота получает имя модели этого устройства, когда панель снова доступна
+  /// (решение владельца 02.11.2026 для Windows: бот модели компьютера не знает и называет устройство «Android»;
+  /// AccountController, `_renameBotDevice`). Android — как раньше: имя от бота.
+  final bool botDeviceModelName;
+
+  /// Настройки устройства с панели, которых на этой платформе нет смысла показывать (решение владельца 03.11.2026):
+  /// на Windows — «Протокол» (выбирается на главном экране), «Отчёты о блокировках», «Мгновенные обновления» и «…через
+  /// Google» (только служба Android). Экран настроек устройства их не показывает и пишет это в журнал один раз; значения
+  /// на панели не меняются.
+  final Set<String> hiddenDeviceSettings;
 
   static const android = PlatformFeatures(
     name: 'android',
@@ -91,6 +113,9 @@ class PlatformFeatures {
     serviceSettings: true,
     switchLog: true,
     probes: true,
+    desktopShell: false,
+    botDeviceModelName: false,
+    hiddenDeviceSettings: {},
   );
 
   static const windows = PlatformFeatures(
@@ -101,11 +126,19 @@ class PlatformFeatures {
     batterySettings: false,
     apkUpdates: false,
     connectionCheck: false,
-    connectOnBoot: false,
+    connectOnBoot: true,
     feedHandover: false,
     serviceSettings: false,
     switchLog: false,
     probes: false,
+    desktopShell: true,
+    botDeviceModelName: true,
+    hiddenDeviceSettings: {
+      'protocol',
+      'block_reports',
+      'instant_updates',
+      'push_updates',
+    },
   );
 }
 
@@ -138,8 +171,11 @@ abstract interface class PlatformBridge {
   /// t.me, mailto: и страница загрузки — в своём приложении (Telegram, почта) или браузере.
   Future<void> openExternal(Uri url);
 
-  /// «Поделиться» текстовым файлом [name] (журнал для поддержки).
-  Future<void> shareTextFile(String name, String text);
+  /// Журнал для поддержки текстовым файлом [name]: Android — окно «Поделиться»; Windows — файл в папке «Загрузки»
+  /// пользователя (окно «Поделиться» Windows с файлом из памяти не открывается: проверка владельца 03.11.2026). Ответ
+  /// — полный путь сохранённого файла или null, если файл передан окну «Поделиться». Отказ — [PlatformCommandError]
+  /// `share_unavailable` или `save_unavailable`.
+  Future<String?> shareTextFile(String name, String text);
 
   /// Названия стран на языке [lang]; кода, которого система не знает, в ответе нет.
   Future<Map<String, String>> countryNames(List<String> codes, String lang);
@@ -371,12 +407,13 @@ class AndroidPlatform implements PlatformBridge, AppLinkListener {
   }
 
   @override
-  Future<void> shareTextFile(String name, String text) =>
-      shareTextFileWith(_log, name, text);
+  Future<String?> shareTextFile(String name, String text) async {
+    await shareTextFileWith(_log, name, text);
+    return null;
+  }
 }
 
-/// «Поделиться» текстовым файлом (share_plus: Android — окно «Поделиться», Windows 10 1809+ — окно «Поделиться»
-/// Windows). Отказ — `share_unavailable`.
+/// «Поделиться» текстовым файлом (share_plus: окно «Поделиться» Android). Отказ — `share_unavailable`.
 Future<void> shareTextFileWith(AppLog log, String name, String text) async {
   final file = XFile.fromData(
     utf8.encode(text),

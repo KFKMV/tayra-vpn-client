@@ -337,7 +337,7 @@ void main() {
       find.byKey(const Key('update_reconnect_vpn')),
       200,
     );
-    expect(find.text('Reconnect the VPN after an update'), findsOneWidget);
+    expect(find.text('Reconnect VPN after updating'), findsOneWidget);
     expect(h.services.settings.toggle('update_reconnect_vpn'), isTrue);
     // Переключатель целиком на экране (над ним — выбор срока журнала): касание — по нему, а не по краю списка.
     await tester.ensureVisible(find.byKey(const Key('update_reconnect_vpn')));

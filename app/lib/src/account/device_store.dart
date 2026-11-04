@@ -31,6 +31,7 @@ class AppDeviceRecord {
     required Uri configUrl,
     this.wgPublicKey,
     this.wgProtocol,
+    this.modelNamePending = false,
   }) : configUrl = nativeConfigUrl(configUrl),
        configUrlFixed = nativeConfigUrl(configUrl) != configUrl;
 
@@ -40,6 +41,8 @@ class AppDeviceRecord {
     configUrl: Uri.parse(r.string('config_url')),
     wgPublicKey: r.optString('wg_public_key'),
     wgProtocol: r.optString('wg_protocol'),
+    // Записи до 02.11.2026 поля не имеют: имя устройства не ждёт замены.
+    modelNamePending: r.optBool('model_name_pending') ?? false,
   );
 
   final int id;
@@ -52,6 +55,10 @@ class AppDeviceRecord {
   final String? wgPublicKey;
   final String? wgProtocol;
 
+  /// Имя устройства пришло из упаковки входа через бота (бот модели компьютера не знает) и при следующем обновлении с
+  /// панелью меняется на модель этого компьютера (Windows, [PlatformFeatures.botDeviceModelName]; решение 02.11.2026).
+  final bool modelNamePending;
+
   AppDeviceRecord withWgKey(String publicKey, String protocol) =>
       AppDeviceRecord(
         id: id,
@@ -59,7 +66,27 @@ class AppDeviceRecord {
         configUrl: configUrl,
         wgPublicKey: publicKey,
         wgProtocol: protocol,
+        modelNamePending: modelNamePending,
       );
+
+  /// Та же запись с именем [newName]; замена имени больше не ждётся.
+  AppDeviceRecord renamed(String newName) => AppDeviceRecord(
+    id: id,
+    name: newName,
+    configUrl: configUrl,
+    wgPublicKey: wgPublicKey,
+    wgProtocol: wgProtocol,
+  );
+
+  /// Та же запись, имя которой ждёт замены на модель ([modelNamePending]).
+  AppDeviceRecord withModelNamePending() => AppDeviceRecord(
+    id: id,
+    name: name,
+    configUrl: configUrl,
+    wgPublicKey: wgPublicKey,
+    wgProtocol: wgProtocol,
+    modelNamePending: true,
+  );
 
   Map<String, Object?> toJson() => {
     'id': id,
@@ -67,6 +94,7 @@ class AppDeviceRecord {
     'config_url': configUrl.toString(),
     'wg_public_key': ?wgPublicKey,
     'wg_protocol': ?wgProtocol,
+    if (modelNamePending) 'model_name_pending': true,
   };
 
   @override

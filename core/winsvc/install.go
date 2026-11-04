@@ -23,8 +23,12 @@ const RecoveryResetSeconds = 24 * 60 * 60
 // не требуется, а оно — частая ступень повышения прав.
 var RequiredPrivileges = []string{"SeChangeNotifyPrivilege", "SeTcbPrivilege", "SeLoadDriverPrivilege"}
 
-// ServiceDependencies — служба стартует после сетевого стека: Nsi (хранилище сетевых интерфейсов) и TcpIp.
-var ServiceDependencies = []string{"Nsi", "TcpIp"}
+// ServiceDependencies — служба стартует после сетевого стека: Nsi (хранилище сетевых интерфейсов) и TcpIp, — и после
+// BFE (Base Filtering Engine, служба WFP): без неё сессия WFP не открывается, и kill switch, который при «Подключать VPN
+// при включении компьютера» служба ставит первым действием (решение владельца 03.11.2026), отказал бы при загрузке
+// Windows, если служба стартовала раньше BFE. BFE выключена — Windows сама не запустит и службу TayraVpn (это видно в
+// «Службах» и в журнале событий «Система»): без WFP подключения без утечек всё равно нет.
+var ServiceDependencies = []string{"Nsi", "TcpIp", "BFE"}
 
 // ServiceDescription — описание в «Службах».
 const ServiceDescription = "Tayra VPN tunnel service: keeps the VPN connection for the Tayra app."

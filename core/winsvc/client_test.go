@@ -74,15 +74,17 @@ func TestServiceSID(t *testing.T) {
 	}
 }
 
-// TestDefaultsInLog — каждое значение по умолчанию и отметка «без подписи» — в строках журнала при запуске.
+// TestDefaultsInLog — каждое значение по умолчанию — в строках журнала при запуске (отметка «без подписи» — строка
+// режима подписи, TestSigningModes).
 func TestDefaultsInLog(t *testing.T) {
 	c := Defaults(`C:\ProgramData\Tayra`, `C:\Program Files\Tayra\tayra-service.exe`, false)
 	if c.ClientImage != `C:\Program Files\Tayra\Tayra.exe` && !strings.HasSuffix(c.ClientImage, "Tayra.exe") {
 		t.Fatalf("client image %s", c.ClientImage)
 	}
 	text := strings.Join(c.LogLines(), "\n")
-	for _, want := range []string{"1048576 bytes per file", "3 old files kept", "hello within 5s", "frame limit 16777216",
-		CmdPipe, EventsPipe, "unsigned build: publisher not checked", "build " + Build, "ipc protocol 1"} {
+	for _, want := range []string{"1048576 bytes per file", "3 old files kept", "hello within 5s",
+		"frame limits: service 16777216 bytes, hello 4096", "requests 16384 (feed.start 12582912)", "16777216 bytes for request bodies of all connections, body within 10s",
+		CmdPipe, EventsPipe, "build " + Build, "ipc protocol 1"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("log lines lack %q:\n%s", want, text)
 		}

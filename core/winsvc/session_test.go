@@ -71,6 +71,23 @@ func (c *client) raw(v any) {
 	}
 }
 
+// sendAsync — запрос из отдельной горутины: запись в net.Pipe ждёт, пока сервер прочитает весь кадр, а служба читает
+// у отклонённого клиента и в канале событий только заголовок и закрывает соединение. Итог записи проверяется ответом
+// сервера и его ошибкой.
+func (c *client) sendAsync(method string, params any) {
+	c.t.Helper()
+	c.id++
+	req := map[string]any{"id": c.id, "method": method}
+	if params != nil {
+		req["params"] = params
+	}
+	b, err := json.Marshal(req)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	go WriteFrame(c.c, b) // соединение закрывает сервер; итог — его ответ и ошибка ServeCmd
+}
+
 func (c *client) recv() Response {
 	c.t.Helper()
 	if err := c.c.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
@@ -200,13 +217,14 @@ func TestVersionMismatch(t *testing.T) {
 }
 
 // TestClientRejected — проверка клиента отказала: только ipc_client_rejected (ни версий, ни сборки службы), причина —
-// в ошибке ServeCmd для журнала службы, соединение закрыто. Проверка — после первого кадра, до разбора hello.
+// в ошибке ServeCmd для журнала службы, соединение закрыто. Проверка — после заголовка первого кадра, до чтения его
+// тела.
 func TestClientRejected(t *testing.T) {
 	s, _ := newTestServer(t)
 	c, done := serveCmd(t, s, func() (Caller, error) {
 		return Caller{}, errors.New("client image \"evil.exe\" is not C:\\Tayra\\Tayra.exe")
 	})
-	c.send(MethodHello, HelloParams{Protocol: ProtocolVersion, Build: "x"})
+	c.sendAsync(MethodHello, HelloParams{Protocol: ProtocolVersion, Build: "x"})
 	r := c.recv()
 	if r.Error == nil || r.Error.Code != CodeClientRejected || r.Result != nil || strings.Contains(r.Error.Message, "test-build") {
 		t.Fatalf("response %+v", r)
@@ -370,7 +388,7 @@ func TestEvents(t *testing.T) {
 	if e := readEvent(); e.Event != EventStatus || string(e.Data) != `{"state":"connecting"}` {
 		t.Fatalf("published event %+v", e)
 	}
-	c.send(MethodStatus, nil)
+	c.sendAsync(MethodStatus, nil)
 	if err := wait(t, done); err == nil || !strings.Contains(err.Error(), "one-way") {
 		t.Fatalf("serve events: %v", err)
 	}
@@ -396,6 +414,7 @@ type methodsRunner struct{}
 func (methodsRunner) Start(context.Context, []byte, string) error {
 	return errors.New("not in this test")
 }
+func (methodsRunner) Hold([]byte) error                   { return nil }
 func (methodsRunner) Select(string) error                 { return nil }
 func (methodsRunner) Probe(context.Context, string) error { return nil }
 func (methodsRunner) Stop(bool) error                     { return nil }

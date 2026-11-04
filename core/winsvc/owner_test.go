@@ -335,7 +335,7 @@ func TestOtherUserDisconnectWhileHolding(t *testing.T) {
 	if err := r.store.Save(service.StoreIntent, []byte("connected")); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.m.Restore(); err != nil {
+	if err := r.m.Restore(false); err != nil {
 		t.Fatal(err)
 	}
 	waitStatus(t, r.m, "holding after a failed reconnect", func(st service.Status) bool {
@@ -477,13 +477,17 @@ func TestDeviceID(t *testing.T) {
 // TestModelName — строки BIOS: заглушки производителей плат не в счёт, производитель не повторяется.
 func TestModelName(t *testing.T) {
 	for _, c := range []struct{ man, prod, want string }{
-		{"LENOVO", "20XW0055US", "LENOVO 20XW0055US"},
-		{"Dell Inc.", "XPS 13 9310", "Dell Inc. XPS 13 9310"},
+		{"LENOVO", "20XW0055US", "Lenovo 20XW0055US"},
+		{"Dell Inc.", "XPS 13 9310", "Dell XPS 13 9310"},
 		{"System manufacturer", "System Product Name", ""},
 		{"To be filled by O.E.M.", "To be filled by O.E.M.", ""},
 		{"ASUS", "ASUS  TUF Gaming", "ASUS TUF Gaming"},
+		{"ASUSTeK COMPUTER INC.", "ROG STRIX B550-F GAMING", "ASUS ROG STRIX B550-F GAMING"},
 		{"", "Surface Laptop 5", "Surface Laptop 5"},
-		{"Micro-Star International Co., Ltd.", "Default string", "Micro-Star International Co., Ltd."},
+		{"Micro-Star International Co., Ltd.", "Default string", "MSI"},
+		{"Gigabyte Technology Co., Ltd.", "B550 AORUS PRO V2", "Gigabyte B550 AORUS PRO V2"},
+		{"Framework Computer Inc.", "Laptop 13", "Framework Laptop 13"},
+		{"Ltd.", "Box", "Ltd. Box"},
 	} {
 		if got := modelName(c.man, c.prod); got != c.want {
 			t.Errorf("%q %q: %q, want %q", c.man, c.prod, got, c.want)

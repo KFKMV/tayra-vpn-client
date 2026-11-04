@@ -84,7 +84,54 @@ ThemeData tayraDarkTheme() => _theme(
   ),
 );
 
-ThemeData _theme(ColorScheme scheme) => ThemeData(colorScheme: scheme);
+/// Текст-акцент (текстовые и контурные кнопки, ссылки, заголовки разделов): в светлой теме —
+/// тёмный янтарь [TayraColors.lightLink] (5.3:1 на кремовом фоне), а не янтарь [TayraColors.amber] — тот на кремовом
+/// фоне 1.6:1 и «сливается» (проверка владельца на Windows 03.11.2026). В тёмной теме — янтарь (10:1 на «мехе»).
+/// Янтарь светлой темы остаётся на заливках: большая кнопка, FilledButton, переключатели, индикаторы.
+Color accentText(ColorScheme scheme) => scheme.brightness == Brightness.light
+    ? TayraColors.lightLink
+    : TayraColors.amber;
+
+ThemeData _theme(ColorScheme scheme) {
+  final accent = accentText(scheme);
+  final base = ThemeData(colorScheme: scheme);
+  final rounded = RoundedRectangleBorder(
+    borderRadius: BorderRadius.circular(16),
+  );
+  return base.copyWith(
+    // Карточки — светлее фона, со скруглением и тонкой рамкой: разделы экрана видны, а не «текст на пустом фоне».
+    cardTheme: CardThemeData(
+      color: scheme.surfaceContainerHigh,
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
+      margin: const EdgeInsets.symmetric(vertical: 6),
+      shape: rounded.copyWith(
+        side: BorderSide(color: scheme.outline.withValues(alpha: 0.25)),
+      ),
+    ),
+    dividerTheme: DividerThemeData(
+      color: scheme.outline.withValues(alpha: 0.25),
+    ),
+    listTileTheme: ListTileThemeData(iconColor: scheme.onSurfaceVariant),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(foregroundColor: accent),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        foregroundColor: accent,
+        side: BorderSide(color: accent.withValues(alpha: 0.6)),
+        minimumSize: const Size(0, 44),
+      ),
+    ),
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(minimumSize: const Size(0, 44)),
+    ),
+    progressIndicatorTheme: ProgressIndicatorThemeData(
+      color: scheme.primary,
+      linearTrackColor: scheme.surfaceContainer,
+    ),
+  );
+}
 
 /// Режим темы по значению локальной настройки `theme_mode` (local_settings.dart).
 ThemeMode themeModeOf(String value) => switch (value) {
