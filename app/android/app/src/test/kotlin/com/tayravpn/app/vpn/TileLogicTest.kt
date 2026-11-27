@@ -11,7 +11,7 @@ class TileLogicTest {
     @Test
     fun lookFollowsTheServiceState() {
         assertEquals(TileLook.ON, tileLook(VpnState.Connected(1)))
-        assertEquals(TileLook.ON, tileLook(VpnState.Checking(1)))
+        assertEquals(TileLook.ON, tileLook(VpnState.Checking(1, quiet = false)))
         assertEquals(TileLook.ON, tileLook(VpnState.Selecting))
         // Переподключение: TUN поднят, трафик мимо VPN не идёт — плитка включена.
         assertEquals(TileLook.ON, tileLook(VpnState.Reconnecting))

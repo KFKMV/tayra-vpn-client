@@ -31,10 +31,40 @@ class ConnectionStateMachineTest {
     @Test
     fun backgroundCheckKeepsConnectionTime() {
         val m = machine(VpnState.Connected(100))
-        assertEquals(VpnState.Checking(100), m.feed(VpnEvent.CheckStarted))
+        assertEquals(VpnState.Checking(100, quiet = true), m.feed(VpnEvent.CheckStarted(quiet = true)))
         assertEquals(VpnState.Connected(100), m.feed(VpnEvent.CheckPassed))
-        assertEquals(VpnState.Selecting, m.feed(VpnEvent.CheckStarted, VpnEvent.CheckFailed))
+        assertEquals(VpnState.Selecting, m.feed(VpnEvent.CheckStarted(quiet = true), VpnEvent.CheckFailed))
         assertEquals(VpnState.Connected(200), m.feed(VpnEvent.SelectionSucceeded(200)))
+    }
+
+    /**
+     * Полевой отчёт 11.11.2026 (сборка 25): каждую минуту «checking» → «connected» в журнале интерфейса и в уведомлении —
+     * владелец принял это за постоянные переподключения. Регулярная проверка снаружи не видна: интерфейс, уведомление и
+     * плитка получают «подключено»; видна только проверка после неудачи.
+     */
+    @Test
+    fun routineCheckIsInvisible() {
+        val m = machine(VpnState.Connected(100))
+        m.feed(VpnEvent.CheckStarted(quiet = true), VpnEvent.CheckPassed)
+        assertEquals(2, log.size)
+        assertTrue(log.all { it.invisible })
+        assertEquals(VpnState.Connected(100), VpnState.Checking(100, quiet = true).shown())
+        assertEquals(TileLook.ON, tileLook(VpnState.Checking(100, quiet = true).shown()))
+        // Мягкий отказ регулярной проверки тоже не меняет видимого: «подключено»; повтор — уже видимая проверка.
+        log.clear()
+        m.feed(VpnEvent.CheckStarted(quiet = true), VpnEvent.CheckSoftFailed)
+        assertTrue(log.all { it.invisible })
+        log.clear()
+        assertEquals(VpnState.Checking(100, quiet = false), m.feed(VpnEvent.CheckStarted(quiet = false)))
+        assertEquals(VpnState.Checking(100, quiet = false), m.state.shown())
+        assertFalse(log.single().invisible)
+        assertFalse(m.handle(VpnEvent.CheckPassed).invisible)
+        // Отказ после регулярной проверки виден: подбор.
+        log.clear()
+        m.feed(VpnEvent.CheckStarted(quiet = true), VpnEvent.CheckFailed)
+        assertEquals(listOf(true, false), log.map { it.invisible })
+        // Отвергнутое событие — не «невидимый переход»: оно пишется в журнал как отвергнутое.
+        assertFalse(machine(VpnState.Disconnected).handle(VpnEvent.CheckPassed).invisible)
     }
 
     @Test
@@ -49,7 +79,7 @@ class ConnectionStateMachineTest {
     fun softCheckFailureKeepsTheConnection() {
         // Порог не достигнут: туннель тот же, время подключения не сбрасывается.
         val m = machine(VpnState.Connected(100))
-        assertEquals(VpnState.Connected(100), m.feed(VpnEvent.CheckStarted, VpnEvent.CheckSoftFailed))
+        assertEquals(VpnState.Connected(100), m.feed(VpnEvent.CheckStarted(quiet = true), VpnEvent.CheckSoftFailed))
         assertFalse(m.handle(VpnEvent.CheckSoftFailed).accepted)
     }
 
@@ -93,7 +123,7 @@ class ConnectionStateMachineTest {
     @Test
     fun wifiThenNoNetworkThenLte() {
         val m = machine(VpnState.Connected(5))
-        assertEquals(VpnState.Checking(5), m.feed(VpnEvent.CheckStarted))
+        assertEquals(VpnState.Checking(5, quiet = true), m.feed(VpnEvent.CheckStarted(quiet = true)))
         // Wi-Fi пропал посреди проверки: переподключение, а не мягкий отказ проверки.
         assertEquals(VpnState.Reconnecting, m.feed(VpnEvent.NetworkLost))
         // Ответ проверки старой сети в Reconnecting не принимается.
@@ -135,7 +165,7 @@ class ConnectionStateMachineTest {
      */
     @Test
     fun revokedBySystemIsAHandOverNotAFailure() {
-        for (s in listOf(VpnState.Connecting, VpnState.Probing, VpnState.Connected(1), VpnState.Checking(1), VpnState.Selecting, VpnState.Reconnecting)) {
+        for (s in listOf(VpnState.Connecting, VpnState.Probing, VpnState.Connected(1), VpnState.Checking(1, quiet = false), VpnState.Selecting, VpnState.Reconnecting)) {
             val m = machine(s)
             assertEquals(s.name(), VpnState.Disconnected, m.feed(VpnEvent.Revoked))
         }
@@ -145,7 +175,7 @@ class ConnectionStateMachineTest {
         // После передачи без нового «Подключить» служба остаётся «не подключено»: сеть, проверки и подбор её не будят.
         val m = machine(VpnState.Connected(1))
         m.feed(VpnEvent.Revoked)
-        for (e in listOf(VpnEvent.NetworkAvailable, VpnEvent.NetworkChanged, VpnEvent.CheckStarted, VpnEvent.CheckFailed, VpnEvent.SelectionStarted)) {
+        for (e in listOf(VpnEvent.NetworkAvailable, VpnEvent.NetworkChanged, VpnEvent.CheckStarted(quiet = true), VpnEvent.CheckFailed, VpnEvent.SelectionStarted)) {
             assertFalse(e.name(), m.handle(e).accepted)
         }
         assertEquals(VpnState.Disconnected, m.state)
@@ -174,7 +204,7 @@ class ConnectionStateMachineTest {
 
     @Test
     fun disconnectFromEveryActiveState() {
-        for (s in listOf(VpnState.Connecting, VpnState.Probing, VpnState.Connected(1), VpnState.Checking(1), VpnState.Selecting, VpnState.Reconnecting)) {
+        for (s in listOf(VpnState.Connecting, VpnState.Probing, VpnState.Connected(1), VpnState.Checking(1, quiet = false), VpnState.Selecting, VpnState.Reconnecting)) {
             assertEquals(s.name(), VpnState.Disconnecting, machine(s).feed(VpnEvent.DisconnectRequested))
         }
     }
@@ -211,7 +241,7 @@ class ConnectionStateMachineTest {
         assertEquals(VpnState.Disconnected, probing.feed(VpnEvent.Stopped))
 
         val selecting = machine(VpnState.Connected(1))
-        assertEquals(VpnState.Disconnecting, selecting.feed(VpnEvent.CheckStarted, VpnEvent.CheckFailed, VpnEvent.DisconnectRequested))
+        assertEquals(VpnState.Disconnecting, selecting.feed(VpnEvent.CheckStarted(quiet = false), VpnEvent.CheckFailed, VpnEvent.DisconnectRequested))
         for (late in listOf(VpnEvent.SelectionSucceeded(1), VpnEvent.SelectionFailed("no_working_endpoint"), VpnEvent.CheckPassed, VpnEvent.Revoked)) {
             assertFalse(late.name(), selecting.handle(late).accepted)
         }
@@ -271,7 +301,7 @@ class ConnectionStateMachineTest {
     fun everyStateHasAWayOut() {
         // Из любого состояния можно прийти в Disconnected — нет тупиков без ручного действия.
         val states = listOf(
-            VpnState.Disconnected, VpnState.Connecting, VpnState.Probing, VpnState.Connected(1), VpnState.Checking(1),
+            VpnState.Disconnected, VpnState.Connecting, VpnState.Probing, VpnState.Connected(1), VpnState.Checking(1, quiet = false),
             VpnState.Selecting, VpnState.Reconnecting, VpnState.Disconnecting, VpnState.Failed("x", Action.RETRY),
         )
         for (s in states) {
@@ -296,7 +326,7 @@ class ConnectionStateMachineTest {
             VpnState.Connecting to "Connecting",
             VpnState.Probing to "Probing",
             VpnState.Connected(1) to "Connected",
-            VpnState.Checking(1) to "Checking",
+            VpnState.Checking(1, quiet = false) to "Checking",
             VpnState.Selecting to "Selecting",
             VpnState.Reconnecting to "Reconnecting",
             VpnState.Disconnecting to "Disconnecting",

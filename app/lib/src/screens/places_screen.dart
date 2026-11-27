@@ -9,8 +9,8 @@ import '../app.dart';
 import '../widgets/common.dart';
 
 /// Список мест (VPN-system docs/19, «Главный экран»; docs/04 `GET /v1/servers`): «Авто», затем страны с городами в
-/// порядке ответа (порядок ленты того же запроса). У города — название на языке пользователя (`city_local`), обычная
-/// скорость сервера (`speed`; null — ничего), «Перегружен» (`busy` — выбрать нельзя). Серые страны (`paid_only`) — «в
+/// порядке ответа (порядок ленты того же запроса). У города — название на языке пользователя (`city_local`) и
+/// «Перегружен» (`busy` — выбрать нельзя); скорость сервера (`speed`) не показывается. Серые страны (`paid_only`) — «в
 /// платной версии». Выбор места — функция платной подписки: в пробной доступно только «Авто». Сколько нод в городе,
 /// не показывается. Задержка до места появится вместе с замерами VPN-службы (Ф1-4).
 class PlacesScreen extends StatefulWidget {
@@ -175,12 +175,9 @@ class _PlacesScreenState extends State<PlacesScreen> {
             enabled: canChoose && !_busy && !city.busy,
             contentPadding: const EdgeInsets.only(left: 40, right: 16),
             title: Text(city.cityFor(l.localeName)),
-            subtitle: Text(
-              [
-                if (city.busy) l.placesBusy,
-                if (city.speed case final sp?) l.placesSpeed(sp.downMbps),
-              ].join(' · '),
-            ),
+            // Скорость сервера (`speed`) пользователю не показывается (решение владельца 25.11.2026): она — для
+            // админки; под городом — только «Перегружен».
+            subtitle: city.busy ? Text(l.placesBusy) : null,
             selected: exit?.country == c.country && exit?.city == city.city,
             trailing: exit?.country == c.country && exit?.city == city.city
                 ? const Icon(Icons.check)

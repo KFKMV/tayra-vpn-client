@@ -43,7 +43,8 @@ const StartFeedFormat = "tayra-start-feed-v1"
 const (
 	// CodeStartFeedOff — в сборке службы нет открытого ключа панели: стартовая лента не принимается.
 	CodeStartFeedOff = "start_feed_off"
-	// CodeStartFeedInvalid — параметры не того вида: лента не base64, подписи нет или она не 64 байта, срока нет.
+	// CodeStartFeedInvalid — параметры не того вида: лента не base64, пустая или больше MaxStartFeedBytes, подписи нет
+	// или она не 64 байта, срока нет.
 	CodeStartFeedInvalid = "start_feed_invalid"
 	// CodeStartFeedSignature — подпись не сходится ни с одним ключом сборки: лента не от панели, изменена или выдана
 	// другому устройству.
@@ -118,12 +119,18 @@ func adoptStartFeed(m *service.Machine, keys StartFeedKeys, p FeedStartParams, n
 	if len(keys) == 0 {
 		return refuse(CodeStartFeedOff, "this build has no panel key for the start feed (START_FEED_PUBKEYS)")
 	}
+	// Длина — до декодирования (base64 длиннее, чем у ленты MaxStartFeedBytes, — память под неё не берётся) и после
+	// (у base64 без «=» в конце лента выходит на 1–2 байта длиннее оценки). Ленту не урезаем: отказ с кодом.
+	if n := len(p.Feed); n > base64.StdEncoding.EncodedLen(MaxStartFeedBytes) {
+		return refuse(CodeStartFeedInvalid, "the start feed in base64 is %d bytes: longer than %d, the base64 of a %d-byte "+
+			"feed (the limit)", n, base64.StdEncoding.EncodedLen(MaxStartFeedBytes), MaxStartFeedBytes)
+	}
 	body, err := base64.StdEncoding.DecodeString(p.Feed)
 	if err != nil || len(body) == 0 {
 		return refuse(CodeStartFeedInvalid, "the start feed is not base64 or empty")
 	}
-	if len(body) > service.FeedMaxBytes {
-		return refuse(CodeStartFeedInvalid, "the start feed is %d bytes, limit %d", len(body), service.FeedMaxBytes)
+	if len(body) > MaxStartFeedBytes {
+		return refuse(CodeStartFeedInvalid, "the start feed is %d bytes, limit %d", len(body), MaxStartFeedBytes)
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(p.Sig, "="))
 	if err != nil || len(sig) != ed25519.SignatureSize {

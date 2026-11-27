@@ -42,6 +42,10 @@ type fakeRunner struct {
 	network  bool
 	ks       string
 	holdErr  error
+	// probeGate — замер ждёт закрытия канала (лента приходит во время замера).
+	probeGate chan struct{}
+	// stale — ответ RestartNeeded: причина поднять туннель заново после смены сети ("" — туннель годится).
+	stale string
 }
 
 func (r *fakeRunner) call(s string) {
@@ -68,6 +72,12 @@ func (r *fakeRunner) Select(key string) error { r.call("select " + key); return 
 func (r *fakeRunner) Probe(_ context.Context, key string) error {
 	r.call("probe " + key)
 	r.mu.Lock()
+	gate := r.probeGate
+	r.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
+	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.answers[key] {
 		return nil
@@ -86,6 +96,15 @@ func (r *fakeRunner) NetworkUp() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.network
+}
+
+func (r *fakeRunner) RestartNeeded(context.Context) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stale != "" {
+		r.calls = append(r.calls, "restart needed")
+	}
+	return r.stale
 }
 
 func (r *fakeRunner) got() []string {
@@ -308,6 +327,32 @@ func TestReconnect(t *testing.T) {
 	}
 	if s := h.wait(t, StateDisconnected); s.KillSwitch != KillSwitchOff {
 		t.Fatalf("status %+v", s)
+	}
+}
+
+// TestReconnectRestartNeeded — после смены сети конфиг туннеля от неё устарел (IPv6 мимо туннеля появился или пропал:
+// шлюз IPv6 другой): туннель — заново с удержанием kill switch, без замера старого туннеля; причина — в журнале.
+func TestReconnectRestartNeeded(t *testing.T) {
+	h := newHarness(t, true)
+	h.run.answers["de-1/vless-reality"] = true
+	if err := h.m.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	first := h.wait(t, StateConnected)
+	h.run.mu.Lock()
+	h.run.calls, h.run.stale = nil, "ipv6 outside the tunnel changed"
+	h.run.mu.Unlock()
+	if err := h.m.NetworkChanged("network changed"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	s := h.wait(t, StateConnected)
+	want := []string{"restart needed", "stop hold", "start de-1/vless-reality", "probe de-1/vless-reality"}
+	if got := h.run.got(); !slices.Equal(got, want) || s.Current != "de-1/vless-reality" || s.ConnectedSinceMillis != first.ConnectedSinceMillis {
+		t.Fatalf("status %+v, calls %v, want %v", s, got, want)
+	}
+	if !h.log.has("network changed: ipv6 outside the tunnel changed: starting the tunnel again") {
+		t.Fatalf("restart reason is not logged: %v", h.log.lines)
 	}
 }
 

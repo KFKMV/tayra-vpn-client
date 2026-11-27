@@ -192,7 +192,8 @@ void main() {
       ];
       expect(order, ['country-DE', 'country-FI', 'country-US']);
       expect(find.text('Нюрнберг'), findsOneWidget);
-      expect(find.text('Обычная скорость сервера 480 Мбит/с'), findsOneWidget);
+      // Скорость сервера пользователю не показывается (решение 25.11.2026).
+      expect(find.textContaining('Мбит/с'), findsNothing);
       expect(find.text('Перегружен'), findsOneWidget);
       expect(find.text('В платной версии'), findsOneWidget);
       expect(find.text('🇩🇪 Германия'), findsOneWidget);
@@ -670,6 +671,54 @@ void main() {
       await tester.tap(find.byKey(const Key('share-log')));
       await tester.pumpAndSettle();
       expect(h.platform.shared.single, isNot(contains('203.0.113.7')));
+    },
+  );
+
+  testWidgets(
+    'support on windows: the saved log stays on the screen with open folder until the next save',
+    (tester) async {
+      final h = await signedIn(tester);
+      h.platform.savedPath =
+          '/home/user/Downloads/tayra-log-$appVersionCode.txt';
+      await tester.tap(find.byKey(const Key('open-settings')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('open-support')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('share-log')));
+      await tester.pumpAndSettle();
+      // Строка не исчезает сама (раньше — сообщение на 8 с, кнопку владелец не увидел, полевой отчёт 0.9.3+25).
+      await tester.pump(const Duration(seconds: 30));
+      expect(find.byKey(const Key('log-saved')), findsOneWidget);
+      expect(
+        find.text('Log saved: tayra-log-$appVersionCode.txt'),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const Key('log-open-folder')));
+      await tester.pumpAndSettle();
+      expect(h.platform.external.last, Uri.directory('/home/user/Downloads'));
+      expect(
+        h.services.log.entries.map((e) => e.message),
+        contains('log folder opened'),
+      );
+      // Папку открыть нечем — текст ошибки и строка журнала, а не тишина.
+      h.platform.noAppFor.add('file');
+      await tester.tap(find.byKey(const Key('log-open-folder')));
+      await tester.pumpAndSettle();
+      expect(
+        find.text(
+          'There is no app to open the link. Install or turn on a browser.',
+        ),
+        findsOneWidget,
+      );
+      expect(
+        h.services.log.entries.map((e) => e.message),
+        contains('log folder is not opened: browser_unavailable'),
+      );
+      // Новое сохранение, окно закрыто без файла — прежней строки нет.
+      h.platform.savedPath = null;
+      await tester.tap(find.byKey(const Key('share-log')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('log-saved')), findsNothing);
     },
   );
 

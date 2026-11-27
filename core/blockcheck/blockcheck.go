@@ -36,12 +36,17 @@ const (
 
 // Выводы — значения BlockReport.verdict.
 const (
-	VerdictIPPort       = "ip_port"
-	VerdictOneName      = "one_name"
-	VerdictNodeLabel    = "node_label"
-	VerdictSNIZone      = "sni_zone"
-	VerdictThrottling   = "throttling"
-	VerdictUndetermined = "undetermined"
+	VerdictIPPort     = "ip_port"
+	VerdictOneName    = "one_name"
+	VerdictNodeLabel  = "node_label"
+	VerdictSNIZone    = "sni_zone"
+	VerdictThrottling = "throttling"
+	// VerdictProtocolReset — TCP (или QUIC) и рукопожатие TLS с рабочим именем проходят, а передача данных через сам
+	// вход (проверка 6) обрывается: DPI узнаёт протокол по поведению (TLS внутри TLS у Trojan, AnyTLS, ShadowTLS) и
+	// рвёт его после рукопожатия. Полевые отчёты 11–12.11.2026: Trojan, AnyTLS и ShadowTLS двух нод в двух сетях давали
+	// «1:ok,2:ok,…,6:reset», а Reality, XHTTP и Hysteria2 тех же нод в то же время работали.
+	VerdictProtocolReset = "protocol_reset"
+	VerdictUndetermined  = "undetermined"
 )
 
 // Классы входа: от него зависит, какие проверки имеют смысл (docs/07, «Проверки блокировок»).
@@ -350,18 +355,27 @@ func Decide(class string, c []Check, neutral string) string {
 	if failed(r1) {
 		return VerdictIPPort
 	}
-	throttled := func() string {
+	if class == ClassPlain {
+		// Без имени нет рукопожатия, которое ответила бы сама нода (TCP мог принять и посредник): обрыв передачи у
+		// такого входа — «не определено», а не «протокол узнан».
 		if r6 == ResultFrozen {
 			return VerdictThrottling
 		}
 		return VerdictUndetermined
 	}
-	if class == ClassPlain {
-		return throttled()
-	}
 	switch {
 	case r2 == ResultOK:
-		return throttled()
+		// Рукопожатие с рабочим именем прошло — нода жива и имя не режут. Итог — по передаче через сам вход (6):
+		// «заморозка» — замедление; обрыв — DPI узнал протокол после рукопожатия. Проверки 3–5 здесь не в счёт:
+		// tls_error в 4 (у panel_tls — случайное имя под чужой меткой, у donor_tls — имя донора на нейтральный адрес) и
+		// в 5 — ожидаемый ответ, а не признак блокировки (plan, комментарии к проверкам).
+		switch r6 {
+		case ResultFrozen:
+			return VerdictThrottling
+		case ResultReset:
+			return VerdictProtocolReset
+		}
+		return VerdictUndetermined
 	case !failed(r2):
 		// Ошибка TLS от ноды на рабочее имя (сертификат, имя снято) или проверки не было — это не блокировка.
 		return VerdictUndetermined

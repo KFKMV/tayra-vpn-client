@@ -94,6 +94,20 @@ class TayraVpnService : VpnService() {
     /** Последний итог проверок блокировки этого подключения (экран отказа): итог, вариант, когда; null — не было. */
     private var lastBlock: Triple<BlockCheckResult, Variant, Long>? = null
 
+    /** Что из итогов проверок видит пользователь: один итог на отказ, «IP или порт» — при повторе (BlockNotices). */
+    private val blockNotices = BlockNotices(blockParams)
+
+    /**
+     * Номер отказа для [blockNotices]: растёт, когда подключение приходит в устойчивое состояние (подключено, отказ,
+     * выключено; onTransition). Проверки, начатые до этого, — итоги одного отказа (отказ проверки и подбор после него).
+     */
+    private var blockEpisode = 0L
+
+    /** «Не определено», отложенное до конца отказа (BlockShow.Hold): показывается, если отказ кончится отказом VPN. */
+    private var heldBlock: HeldBlock? = null
+
+    private data class HeldBlock(val episode: Long, val result: BlockCheckResult, val variant: Variant, val at: Long)
+
     private val secrets by lazy { SecretStore(this) }
     private val wgKeys by lazy { WgKeys(secrets) }
     private val store by lazy { FeedStore(secrets, ::log) }
@@ -1605,7 +1619,12 @@ class TayraVpnService : VpnService() {
         scheduleWakeAlarm()
     }
 
-    /** Фоновая проверка: только текущий вариант (трафик замеров — VPN-system docs/19); заодно — пора ли вернуться. */
+    /**
+     * Фоновая проверка: только текущий вариант (трафик замеров — VPN-system docs/19); заодно — пора ли вернуться.
+     * Регулярная проверка (неудач подряд нет) не видна пользователю (VpnState.Checking.quiet, docs/07, «Фоновая проверка
+     * не видна»): вместо двух строк перехода — одна строка «routine check passed», подряд идущие сворачиваются в ×N
+     * (LogFold); неудача — строкой warn и видимым повтором.
+     */
     private fun check() {
         val v = running ?: return
         val key = current ?: return
@@ -1615,7 +1634,8 @@ class TayraVpnService : VpnService() {
         }
         val r = runId
         lastCheckAt = SystemClock.elapsedRealtime()
-        machine.handle(VpnEvent.CheckStarted)
+        val quiet = guard.failsInRow == 0
+        machine.handle(VpnEvent.CheckStarted(quiet))
         probeOne(r, key) { p ->
             if (wakeCheckPending) {
                 wakeCheckPending = false
@@ -1624,6 +1644,7 @@ class TayraVpnService : VpnService() {
             if (machine.state !is VpnState.Checking) return@probeOne
             if (p.ok) {
                 guard.passed()
+                if (quiet) say("info", "routine check passed: $key ${p.millis} ms")
                 machine.handle(VpnEvent.CheckPassed)
                 scheduleRegularCheck()
                 maybeReturn(r, v)
@@ -2992,6 +3013,7 @@ class TayraVpnService : VpnService() {
         val a = blockLimiter.admit(keys, System.currentTimeMillis())
         for ((k, reason) in a.skipped) say("info", "block check of $k ($why) skipped: $reason")
         val network = reportNetworkType(underlying?.let { describe(it) }?.type)
+        val episode = blockEpisode
         for (key in a.run) {
             val v = view.variant(key)
             if (v == null) {
@@ -3011,25 +3033,65 @@ class TayraVpnService : VpnService() {
                 }
                 main.post {
                     blockLimiter.done(key)
-                    if (result != null) onBlockResult(result, v, network)
+                    if (result != null) onBlockResult(result, v, network, episode)
                 }
             }
         }
     }
 
-    /** Итог проверок: вывод — «Авто», запись журнала переключений, итог — интерфейсу для отчёта панели. */
-    private fun onBlockResult(r: BlockCheckResult, v: Variant, network: String) {
+    /**
+     * Итог проверок: вывод — «Авто» и строка журнала службы (всегда), итог — интерфейсу для отчёта панели (всегда);
+     * запись журнала переключений и текст на экране отказа — по правилу [blockNotices] (один итог на отказ, «не
+     * определено» — только при отказе VPN, «IP или порт» — при повторе); не показанный — строкой журнала с причиной.
+     */
+    private fun onBlockResult(r: BlockCheckResult, v: Variant, network: String, episode: Long) {
         val now = System.currentTimeMillis()
         say("info", r.line())
         blockVerdicts.add(r, now)
+        if (r.verdict == BlockVerdict.PROTOCOL_RESET) {
+            say("info", "auto: ${r.affected.size} endpoint(s) of the profile ${v.profile} go last on this network for " +
+                "${blockParams.verdictTtlMillis / 1000} s (block_verdict_ttl_s): the provider resets this protocol")
+        }
         val s = machine.state
         val via = running?.variant(current)?.takeIf { s is VpnState.Connected || s is VpnState.Checking }
-        lastBlock = Triple(r, v, now)
-        val reached = r.checks.count { it.result == "ok" || it.result == "tls_error" }
-        journal.add(SwitchRecord(now, VariantRef.of(v), via?.let { VariantRef.of(it) }, SwitchReason.BLOCK_CHECK,
-            r.checks.count { it.result != "skipped" }, reached, null, BlockVerdict.code(r.verdict)))
         pendingReports.add(PendingBlockReport.of(r, v, now, network, via?.profile ?: ""))
+        when (val d = blockNotices.decide(r, episode, BlockShowState.of(s), network, now)) {
+            BlockShow.Show -> showBlock(r, v, now)
+            is BlockShow.Hold -> {
+                say("info", "block check ${r.key}: verdict ${r.verdict} held: ${d.why}")
+                // Первое отложенное в этом отказе: больше одного всё равно не покажется.
+                if (heldBlock?.episode != episode) heldBlock = HeldBlock(episode, r, v, now)
+            }
+            is BlockShow.Hide -> say("info", "block check ${r.key}: verdict ${r.verdict} not shown: ${d.why}")
+        }
         pushState()
+    }
+
+    /** Итог виден пользователю: запись журнала переключений и текст на экране отказа (lastBlock). */
+    private fun showBlock(r: BlockCheckResult, v: Variant, at: Long) {
+        val s = machine.state
+        val via = running?.variant(current)?.takeIf { s is VpnState.Connected || s is VpnState.Checking }
+        lastBlock = Triple(r, v, at)
+        val reached = r.checks.count { it.result == "ok" || it.result == "tls_error" }
+        journal.add(SwitchRecord(at, VariantRef.of(v), via?.let { VariantRef.of(it) }, SwitchReason.BLOCK_CHECK,
+            r.checks.count { it.result != "skipped" }, reached, null, BlockVerdict.code(r.verdict)))
+    }
+
+    /**
+     * Отказ кончился ([to] — подключено, отказ или выключено): отложенное «не определено» показывается только при отказе
+     * VPN (если по отказу ещё ничего не показано), иначе — строкой журнала; итоги следующих проверок — уже другого отказа.
+     */
+    private fun endBlockEpisode(to: VpnState) {
+        heldBlock?.let { h ->
+            heldBlock = null
+            if (to is VpnState.Failed && blockNotices.claim(h.episode)) {
+                say("info", "block check ${h.result.key}: held verdict ${h.result.verdict} shown: the vpn failed")
+                showBlock(h.result, h.variant, h.at)
+            } else {
+                say("info", "block check ${h.result.key}: held verdict ${h.result.verdict} not shown: the failure ended in ${to.name()}")
+            }
+        }
+        blockEpisode++
     }
 
     private fun ackBlockReports(json: String?) {
@@ -3175,12 +3237,25 @@ class TayraVpnService : VpnService() {
             say("warn", "vpn transition rejected: ${t.rejected}")
             return
         }
+        if (t.invisible) {
+            // Начало и конец регулярной проверки работающего туннеля: снаружи ничего не изменилось — ни строки перехода,
+            // ни сообщения интерфейсу (итог проверки — строкой в check(); docs/07, «Фоновая проверка не видна»).
+            applyPendingWhenConnected(to)
+            return
+        }
         val code = (to as? VpnState.Failed)?.let { " code=${it.code} action=${it.action.code}" } ?: ""
-        say("info", "vpn transition: ${t.from.name()} --${t.event.name()}--> ${to.name()}$code")
+        val quiet = if ((t.from as? VpnState.Checking)?.quiet == true) " (after a routine check)" else ""
+        say("info", "vpn transition: ${t.from.name()} --${t.event.name()}--> ${to.name()}$code$quiet")
         if (to != VpnState.Connecting) connectStep = null
+        if (to is VpnState.Connected || to is VpnState.Failed || to == VpnState.Disconnected) endBlockEpisode(to)
         pushNow()
         TileHub.publish(to)
         noticesAfter(t.from, to)
+        applyPendingWhenConnected(to)
+    }
+
+    /** Новая лента ждала конца проверки или подбора: применить, когда снова «подключено». */
+    private fun applyPendingWhenConnected(to: VpnState) {
         val p = pendingApply
         if (p != null && to is VpnState.Connected) {
             pendingApply = null

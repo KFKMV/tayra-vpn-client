@@ -1,5 +1,5 @@
 {
-  "description": "Примеры очистки журнала клиента — дополнение к redact_cases.json (копии примеров панели): стек службы Windows и сбоя службы Android, пути и имена файлов Windows, следствия общей политики для журнала ядра. input — строка журнала; expected — итог выгрузки (app/lib/src/support/redact.dart, виды панели), counts — её замены по видам; expected_core — итог ядра и службы Android (core/redact, Redact.kt). Описание — README.md рядом.",
+  "description": "Примеры очистки журнала клиента — дополнение к redact_cases.json (копии примеров панели): стек службы Windows и сбоя службы Android, пути и имена файлов Windows, личные папки, следствия общей политики для журнала ядра. input — строка журнала; expected — итог выгрузки (app/lib/src/support/redact.dart, виды панели), counts — её замены по видам; expected_core — итог ядра и службы Android (core/redact, Redact.kt). Описание — README.md рядом.",
   "cases": [
     {
       "name": "service panic: go stack with -trimpath positions",
@@ -54,13 +54,11 @@
       "expected_core": "failed in [host](): bad field"
     },
     {
-      "name": "windows file names without a listed extension are redacted",
-      "input": "start tayra-service.exe and Tayra.exe; wintun.dll; service.log",
-      "expected": "start [host] and [host]; [host]; service.log",
-      "counts": {
-        "host": 3
-      },
-      "expected_core": "start [host] and [host]; [host]; service.log"
+      "name": "windows file names with a listed extension are kept",
+      "input": "start tayra-service.exe and Tayra.exe; wintun.dll; TayraSetup.MSI; service.log",
+      "expected": "start tayra-service.exe and Tayra.exe; wintun.dll; TayraSetup.MSI; service.log",
+      "counts": {},
+      "expected_core": "start tayra-service.exe and Tayra.exe; wintun.dll; TayraSetup.MSI; service.log"
     },
     {
       "name": "uuid and key",
@@ -78,6 +76,33 @@
       "expected": "open /data/user/0/com.tayravpn.app/no_backup/vpn/service.log: permission denied",
       "counts": {},
       "expected_core": "open /data/user/0/com.tayravpn.app/no_backup/vpn/service.log: permission denied"
+    },
+    {
+      "name": "windows file name with an unlisted extension is redacted",
+      "input": "run tayra-update.bin and tayra.app",
+      "expected": "run [host] and [host]",
+      "counts": {
+        "host": 2
+      },
+      "expected_core": "run [host] and [host]"
+    },
+    {
+      "name": "profile folder with a dotted name inside a kept path",
+      "input": "read /home/eldar.ivanov/.config/tayra.app/settings: not found",
+      "expected": "read /home/[user]/.config/tayra.app/settings: not found",
+      "counts": {
+        "user": 1
+      },
+      "expected_core": "read /home/[user]/.config/tayra.app/settings: not found"
+    },
+    {
+      "name": "profile folder with a cyrillic name and a space in the path",
+      "input": "open D:\\Users\\Эльдар\\Рабочий стол\\tayra.log failed",
+      "expected": "open D:\\Users\\[user]\\Рабочий стол\\tayra.log failed",
+      "counts": {
+        "user": 1
+      },
+      "expected_core": "open D:\\Users\\[user]\\Рабочий стол\\tayra.log failed"
     }
   ]
 }

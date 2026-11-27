@@ -35,6 +35,7 @@ const blockVerdicts = {
   'node_label',
   'sni_zone',
   'throttling',
+  'protocol_reset',
   'undetermined',
 };
 
@@ -46,13 +47,18 @@ String blockVerdictText(AppLocalizations l, String verdict) =>
       'node_label' => l.blockVerdictNodeLabel,
       'sni_zone' => l.blockVerdictSniZone,
       'throttling' => l.blockVerdictThrottling,
+      'protocol_reset' => l.blockVerdictProtocolReset,
       _ => l.blockVerdictUndetermined,
     };
 
 /// Что сделать пользователю на экране отказа по выводу проверок.
 String blockAdviceText(AppLocalizations l, String verdict) => switch (verdict) {
   'ip_port' => l.blockAdviceAddress,
-  'one_name' || 'node_label' || 'sni_zone' => l.blockAdviceName,
+  // Протокол узнан и оборван — помогает другой протокол, как и при блокировке по имени.
+  'one_name' ||
+  'node_label' ||
+  'sni_zone' ||
+  'protocol_reset' => l.blockAdviceName,
   'throttling' => l.blockAdviceThrottling,
   _ => l.blockAdviceUndetermined,
 };
@@ -225,6 +231,13 @@ String? _app(
       return l.errorKillSwitchFailed;
     case 'vpn_not_owner':
       return l.errorVpnNotOwner;
+    // Проверка сети мимо туннеля службой Windows: соединения блокирует программа на компьютере (docs/05-errors.md,
+    // «Служба Windows»); `programs` — имена provider WFP других программ через запятую, если служба их нашла.
+    case 'direct_tcp_blocked':
+      final programs = params['programs'];
+      return programs is String && programs.isNotEmpty
+          ? l.errorDirectTcpBlockedBy(programs)
+          : l.errorDirectTcpBlocked;
     case 'feed_source_invalid':
       return l.errorFeedSourceInvalid;
     // Стартовая лента упаковки бота службе Windows (feed.start, docs/05-errors.md, «Служба Windows»).

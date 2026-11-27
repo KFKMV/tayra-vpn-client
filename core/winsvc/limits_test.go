@@ -167,12 +167,77 @@ func TestRequestLimitPerMethod(t *testing.T) {
 	budgetEmpty(t, s)
 }
 
-// TestStartFeedFrameFitsFeed — предел feed.start вмещает самую большую ленту (service.FeedMaxBytes) в base64 с
-// подписью и сроком; бюджет вмещает самый большой запрос.
+// TestStartFeedFrameFitsFeed — предел feed.start вмещает самую большую стартовую ленту (MaxStartFeedBytes) в base64 с
+// подписью, сроком и JSON запроса; бюджет вмещает два самых больших запроса сразу, кадр службы — ответ с этой лентой.
 func TestStartFeedFrameFitsFeed(t *testing.T) {
-	need := base64.StdEncoding.EncodedLen(service.FeedMaxBytes) + 1024
-	if MaxStartFeedFrame < need || RequestBudget < MaxStartFeedFrame || MaxStartFeedFrame > MaxFrame {
-		t.Fatalf("feed.start limit %d, need %d; budget %d, service frame %d", MaxStartFeedFrame, need, RequestBudget, MaxFrame)
+	sig := strings.Repeat("s", 86) // подпись Ed25519 в base64url без «=»
+	req, err := json.Marshal(Request{ID: 1 << 53, Method: MethodFeedStart, Params: mustJSON(t, FeedStartParams{
+		Feed: strings.Repeat("A", base64.StdEncoding.EncodedLen(MaxStartFeedBytes)), Expires: 1 << 40, Sig: sig})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(req) > MaxStartFeedFrame || RequestBudget < 2*MaxStartFeedFrame || MaxStartFeedFrame > MaxFrame ||
+		MaxStartFeedBytes > service.FeedMaxBytes {
+		t.Fatalf("feed.start limit %d, largest request %d; budget %d, service frame %d, start feed %d, service feed %d",
+			MaxStartFeedFrame, len(req), RequestBudget, MaxFrame, MaxStartFeedBytes, service.FeedMaxBytes)
+	}
+}
+
+func mustJSON(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// TestOversizedStartFeedNotAllocated — после hello заголовок объявляет запрос на байт больше MaxStartFeedFrame (или
+// почти 4 ГиБ): служба читает только заголовок, отвечает ipc_frame_too_large с пределом и закрывает соединение — память
+// под тело не берётся (самое большое чтение — тело hello, рост кучи меньше 1 МиБ, бюджет пуст).
+func TestOversizedStartFeedNotAllocated(t *testing.T) {
+	hello := mustJSON(t, Request{ID: 1, Method: MethodHello, Params: mustJSON(t, HelloParams{Protocol: ProtocolVersion, Build: "t"})})
+	for _, n := range []uint32{MaxStartFeedFrame + 1, 0xfffffff0} {
+		s, _ := newTestServer(t)
+		var in bytes.Buffer
+		if err := WriteFrame(&in, hello); err != nil {
+			t.Fatal(err)
+		}
+		c := &headerConn{hdr: binary.LittleEndian.AppendUint32(in.Bytes(), n)}
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		err := s.ServeCmd(context.Background(), c, accept)
+		runtime.ReadMemStats(&after)
+		if errCode(err) != CodeFrameTooLarge {
+			t.Errorf("length %d: serve %v, want %s", n, err, CodeFrameTooLarge)
+		}
+		out := bytes.NewReader(c.written.Bytes())
+		var rs []Response
+		for {
+			b, err := ReadFrame(out)
+			if err != nil {
+				break
+			}
+			var r Response
+			if err := json.Unmarshal(b, &r); err != nil {
+				t.Fatal(err)
+			}
+			rs = append(rs, r)
+		}
+		if len(rs) != 2 || rs[0].Error != nil || rs[1].Error == nil || rs[1].Error.Code != CodeFrameTooLarge ||
+			!strings.Contains(rs[1].Error.Message, fmt.Sprintf("limit %d", MaxStartFeedFrame)) {
+			t.Errorf("length %d: responses %+v", n, rs)
+		}
+		if c.maxRead > len(hello) || !c.closed {
+			t.Errorf("length %d: largest read %d bytes (the hello body is %d), closed %t", n, c.maxRead, len(hello), c.closed)
+		}
+		if grown := after.TotalAlloc - before.TotalAlloc; grown > 1<<20 {
+			t.Errorf("length %d: %d bytes allocated while refusing the frame", n, grown)
+		}
+		if used := s.budget.inUse(); used != 0 {
+			t.Errorf("length %d: %d bytes of the budget left in use", n, used)
+		}
 	}
 }
 

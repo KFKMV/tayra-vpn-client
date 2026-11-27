@@ -558,7 +558,7 @@ class VpnBlockCheck {
     required this.city,
   });
 
-  /// ip_port, one_name, node_label, sni_zone, throttling, undetermined (VPN-system docs/19).
+  /// ip_port, one_name, node_label, sni_zone, throttling, protocol_reset, undetermined (VPN-system docs/19; docs/07).
   String verdict;
 
   int atMillis;

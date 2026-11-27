@@ -155,12 +155,6 @@ func (r *runner) Start(ctx context.Context, feed []byte, key string) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.t != nil {
-		if err := r.t.Close(); err != nil {
-			r.log.Log(engine.LevelWarn, "tunnel: close before a new start: "+redact.Line(err.Error()))
-		}
-		r.t = nil
-	}
 	hold, err := holdRules(feed)
 	if err != nil {
 		return err
@@ -168,10 +162,23 @@ func (r *runner) Start(ctx context.Context, feed []byte, key string) error {
 	// Без туннеля сокеты службы к нодам ещё не нужны: только DNS имён нод (правило firewall) и сети мимо VPN.
 	direct := hold.ServiceAnywhere
 	hold.ServiceAnywhere = false
-	if err := r.apply(hold, "holding (tunnel starting)"); err != nil {
+	// Туннель уже работает (новая лента при подключённом VPN — service.Machine.applyFeed, или переподключение): сначала
+	// kill switch «держать» по новой ленте, затем прежний туннель закрывается — в промежутке без TUN ничего не уходит мимо
+	// туннеля, а локальная сеть и сети мимо VPN — уже по новой ленте (docs/08, «Служба: автомат»).
+	what := "holding (tunnel starting)"
+	if r.t != nil {
+		what = "holding (the running tunnel is replaced)"
+	}
+	if err := r.apply(hold, what); err != nil {
 		return err
 	}
 	r.rules = hold
+	if r.t != nil {
+		if err := r.t.Close(); err != nil {
+			r.log.Log(engine.LevelWarn, "tunnel: close before a new start: "+redact.Line(err.Error()))
+		}
+		r.t = nil
+	}
 	start := time.Now()
 	t, err := tunnel.Start(ctx, 0, feed, tunnel.Options{DNS: r.dns, Endpoint: key, WGPrivateKey: r.keys.Private(),
 		CacheDir: r.cacheDir, LogLevel: r.logLevel}, platform{log: r.log, prot: r.prot})
@@ -296,6 +303,28 @@ func (r *runner) NetworkUp() bool {
 	}
 	_, ok := r.mon.Default()
 	return ok
+}
+
+// RestartNeeded — после смены сети: IPv6 мимо туннеля проверяется заново (tunnel.Tunnel.CheckDirectIPv6). Шлюз IPv6 от
+// итога меняется — туннель нужно поднять заново: правила шлюза — часть конфига sing-box, а перезапуск через автомат
+// (Stop с удержанием и Start) ставит и kill switch заново по новому адаптеру Wintun. Проверка не удалась (туннель уже
+// закрыт) — строка в журнале и тоже перезапуск: не молча на старых правилах.
+func (r *runner) RestartNeeded(ctx context.Context) string {
+	r.mu.Lock()
+	t := r.t
+	r.mu.Unlock()
+	if t == nil {
+		return ""
+	}
+	changed, err := t.CheckDirectIPv6(ctx)
+	if err != nil {
+		r.log.Log(engine.LevelWarn, "network changed: ipv6 outside the tunnel is not checked: "+redact.Line(err.Error()))
+		return "ipv6 outside the tunnel is not checked (" + coreerr.Code(err) + ")"
+	}
+	if changed {
+		return "ipv6 outside the tunnel changed, the ipv6 gate of the tunnel with it"
+	}
+	return ""
 }
 
 // shutdown — служба останавливается: туннель закрывается, kill switch не снимается (пользователь VPN не отключал —

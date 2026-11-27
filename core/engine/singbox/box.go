@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -308,7 +309,30 @@ func (w logWriter) WriteMessage(level log.Level, message string) {
 	default:
 		lv = engine.LevelDebug
 	}
-	w.l.Log(lv, "sing-box: "+redact.Line(strings.TrimSpace(ansi.ReplaceAllString(message, ""))))
+	message = strings.TrimSpace(ansi.ReplaceAllString(message, ""))
+	w.l.Log(lv, "sing-box: "+redact.Line(message)+destinationFamily(message))
+}
+
+// openConnection — адрес назначения в строке sing-box об отказе набора («open connection to 192.0.2.1:443 using …»,
+// «open connection to [2001:db8::1]:443 using …»).
+var openConnection = regexp.MustCompile(`open connection to (\S+) using `)
+
+// destinationFamily — « (destination ipv4)» или « (destination ipv6)» для строки об отказе набора: адрес журнал
+// вычищает ([ip]), а семейство показывает, какой путь отказал (полевой журнал 0.9.3+25: сотни «unreachable network»
+// мимо VPN — по IPv6, у Wi-Fi его нет). Имя вместо адреса и другие строки — пусто.
+func destinationFamily(message string) string {
+	m := openConnection.FindStringSubmatch(message)
+	if m == nil {
+		return ""
+	}
+	a, err := netip.ParseAddrPort(m[1])
+	if err != nil {
+		return ""
+	}
+	if a.Addr().Unmap().Is4() {
+		return " (destination ipv4)"
+	}
+	return " (destination ipv6)"
 }
 
 var _ log.PlatformWriter = logWriter{}

@@ -79,6 +79,9 @@ type Status struct {
 	// FeedRev — номер сохранённой ленты: растёт с каждой новой лентой (подключение, feed.refresh) и при её удалении
 	// (device.clear). Интерфейс по его смене перечитывает ленту для экранов (feed.state), как onFeed на Android.
 	FeedRev uint64 `json:"feed_rev"`
+	// SettingsApply — итог применения новых настроек устройства работающим VPN (как settingsApply службы Android): новая
+	// лента пришла, пока VPN подключён или подключается (apply.go). nil — с запуска службы такого не было.
+	SettingsApply *SettingsApply `json:"settings_apply,omitempty"`
 }
 
 // Причины удержания kill switch (Status.KillSwitchReason).
@@ -116,6 +119,11 @@ type Runner interface {
 	Leftover() (bool, error)
 	// NetworkUp — есть ли сеть мимо туннеля (маршрут по умолчанию).
 	NetworkUp() bool
+	// RestartNeeded — после смены сети (reconnect): то, от чего зависит конфиг работающего туннеля, сверяется с новой
+	// сетью — IPv6 мимо туннеля (шлюз IPv6, tunnel.Tunnel.CheckDirectIPv6). Ответ — причина, по которой туннель нужно
+	// поднять заново (Stop с удержанием, затем Start — kill switch ставится заново), или "": туннель годится как есть
+	// (туннеля нет — тоже "").
+	RestartNeeded(ctx context.Context) string
 }
 
 // Config — параметры автомата. Значения по умолчанию — Defaults, все — в журнал при запуске (LogLines).
@@ -195,6 +203,12 @@ type Machine struct {
 	// fileMu — чтение и запись записи ленты (state\feed.bin) по одному, коротко: feed.state не ждёт идущий запрос, а
 	// чтение не мешает замене файла (переименование на Windows отказывает, пока файл открыт).
 	fileMu sync.Mutex
+
+	// pendingFeed — новейшая лента, пришедшая при поднятом или поднимающемся туннеле: её применяет операция applyFeed
+	// (applyQueued — она уже в очереди), applyWait — интерфейсу сообщено pending и он ждёт итога; под mu.
+	pendingFeed []byte
+	applyQueued bool
+	applyWait   bool
 
 	ops  chan func(context.Context)
 	stop chan struct{}
@@ -970,14 +984,18 @@ func (m *Machine) reconnect(ctx context.Context, why string) {
 	body, v := m.feed, m.view
 	m.mu.Unlock()
 	since := time.UnixMilli(st.ConnectedSinceMillis)
-	if key, err := m.probeCandidates(ctx, v, st.Current); err == nil {
+	// Конфиг туннеля зависит от сети (IPv6 мимо туннеля): не годится — сразу заново, замер старого туннеля не нужен.
+	if stale := m.run.RestartNeeded(ctx); stale != "" {
+		m.log.Log(engine.LevelInfo, fmt.Sprintf("%s: %s: starting the tunnel again", why, stale))
+	} else if key, err := m.probeCandidates(ctx, v, st.Current); err == nil {
 		m.log.Log(engine.LevelInfo, fmt.Sprintf("%s: reconnected through %s", why, key))
 		m.connected(key, since)
 		return
 	} else if ctx.Err() != nil {
 		return
+	} else {
+		m.log.Log(engine.LevelWarn, fmt.Sprintf("%s: no variant answered through the running tunnel: starting the tunnel again", why))
 	}
-	m.log.Log(engine.LevelWarn, fmt.Sprintf("%s: no variant answered through the running tunnel: starting the tunnel again", why))
 	if err := m.run.Stop(true); err != nil {
 		m.log.Log(engine.LevelError, "reconnect: stop the tunnel: "+redact.Line(err.Error()))
 	}

@@ -9,6 +9,7 @@ import 'package:tayra_vpn/src/app.dart';
 import 'package:tayra_vpn/src/platform/windows/autostart.dart';
 import 'package:tayra_vpn/src/platform/windows/windows_shell.dart';
 import 'package:tayra_vpn/src/settings/local_settings.dart';
+import 'package:tayra_vpn/src/vpn/vpn_controller.dart';
 
 import 'harness.dart';
 import 'windows_fake_service.dart';
@@ -18,6 +19,7 @@ Future<(WindowsHarness, FakeShellHost, WindowsShell)> _rig({
   Map<String, String> settings = const {'language': 'en'},
   FakeWindowsService Function(FakePanel p)? service,
   bool hidden = false,
+  List<String>? messages,
 }) async {
   final p = FakePanel();
   final svc = service?.call(p) ?? FakeWindowsService(p.client());
@@ -36,6 +38,7 @@ Future<(WindowsHarness, FakeShellHost, WindowsShell)> _rig({
     account: h.services.account,
     settings: h.services.settings,
     log: h.services.log,
+    showMessage: (t) => messages?.add(t),
     strings: () => l,
   );
   h.services.desktop = shell;
@@ -102,7 +105,7 @@ void main() {
       shell.onHiddenToTray();
       await tester.pumpAndSettle();
       expect(host.notices, hasLength(1));
-      // Выключено — закрытие окна закрывает приложение (VPN — у службы).
+      // Выключено — закрытие окна закрывает приложение и отключает VPN этого пользователя.
       await h.services.settings.set(windowsCloseToTrayKey, 'false');
       await tester.pumpAndSettle();
       expect(host.closeToTray, [true, false]);
@@ -110,7 +113,7 @@ void main() {
       expect(
         _log(h.services),
         contains(
-          'closing the window quits the app (windows_close_to_tray=false, the setting); the vpn keeps running',
+          'closing the window quits the app and disconnects the vpn of this user (windows_close_to_tray=false, the setting)',
         ),
       );
       shell.stop();
@@ -120,12 +123,11 @@ void main() {
   testWidgets(
     'started with --tray: logged; tray commands and runner errors are logged with the place',
     (tester) async {
-      final (h, _, shell) = await _rig(hidden: true);
+      final (h, host, shell) = await _rig(hidden: true);
       await shell.start();
       expect(shell.startedHidden, isTrue);
       shell
         ..onTrayCommand('open')
-        ..onTrayCommand('quit')
         ..onTrayCommand('bogus')
         ..onShellError('taskbar created: NIM_ADD', 'error 1460: timeout');
       await tester.pumpAndSettle();
@@ -136,7 +138,7 @@ void main() {
           'started in the tray without a window (--tray, autostart at sign-in)',
         ),
       );
-      expect(text, contains('quit from the tray; the vpn keeps running'));
+      expect(host.quits, 0);
       expect(text, contains('unknown tray command "bogus"'));
       expect(
         text,
@@ -243,4 +245,232 @@ void main() {
       shell.stop();
     },
   );
+
+  test(
+    'quitting the app and the vpn: by the state of the service and the owner',
+    () {
+      QuitVpn of(VpnStatus s, [VpnOwner owner = VpnOwner.self]) =>
+          quitVpnAction(s, owner);
+      final holding = VpnHold(reason: killSwitchHoldReason, mode: 'blocked');
+      final boot = VpnHold(reason: killSwitchBootHoldReason, mode: 'blocked');
+      final cases = <(String, QuitVpn, QuitVpn)>[
+        (
+          'disconnected',
+          of(vpnStatus(VpnStateKind.disconnected)),
+          QuitVpn.nothing,
+        ),
+        (
+          'failed without the kill switch',
+          of(vpnStatus(VpnStateKind.failed, errorCode: 'probe_failed')),
+          QuitVpn.nothing,
+        ),
+        (
+          'connected',
+          of(vpnStatus(VpnStateKind.connected)),
+          QuitVpn.disconnect,
+        ),
+        (
+          'connecting',
+          of(vpnStatus(VpnStateKind.connecting)),
+          QuitVpn.disconnect,
+        ),
+        ('probing', of(vpnStatus(VpnStateKind.probing)), QuitVpn.disconnect),
+        (
+          'reconnecting',
+          of(vpnStatus(VpnStateKind.reconnecting)),
+          QuitVpn.disconnect,
+        ),
+        (
+          'failed, the kill switch holds',
+          of(vpnStatus(VpnStateKind.failed, hold: holding)),
+          QuitVpn.disconnect,
+        ),
+        (
+          'holding since the computer started',
+          of(vpnStatus(VpnStateKind.connecting, hold: boot)),
+          QuitVpn.disconnect,
+        ),
+        (
+          'disconnecting',
+          of(vpnStatus(VpnStateKind.disconnecting)),
+          QuitVpn.wait,
+        ),
+        (
+          'another windows user',
+          of(vpnStatus(VpnStateKind.connected), VpnOwner.other),
+          QuitVpn.otherOwner,
+        ),
+        (
+          'service unavailable',
+          of(vpnStatus(VpnStateKind.connected)..serviceBound = false),
+          QuitVpn.serviceUnavailable,
+        ),
+      ];
+      for (final (name, got, want) in cases) {
+        expect(got, want, reason: name);
+      }
+    },
+  );
+
+  /// Служба: VPN пользователя A подключён.
+  FakeWindowsService connectedService(FakePanel p) =>
+      FakeWindowsService(p.client())
+        ..owner = windowsUserA
+        ..feedUrl = deviceRecord().configUrl.toString()
+        ..state = 'connected'
+        ..killSwitch = 'on'
+        ..since = 1;
+
+  testWidgets(
+    '«Quit» in the tray: the vpn of this user is disconnected through the service, then the app quits',
+    (tester) async {
+      final (h, host, shell) = await _rig(service: connectedService);
+      await shell.start();
+      await tester.pumpAndSettle();
+      expect(h.services.vpn.value.state, VpnStateKind.connected);
+      shell.onTrayCommand('quit');
+      await tester.pumpAndSettle();
+      expect(h.service.callsOf(windowsUserA), contains('disconnect'));
+      expect(h.services.vpn.value.state, VpnStateKind.disconnected);
+      expect(host.quits, 1);
+      final text = _log(h.services);
+      expect(
+        text,
+        contains('vpn disconnect: quitting the app (the tray menu «Quit»)'),
+      );
+      expect(
+        text,
+        contains('quit (the tray menu «Quit»): the vpn is disconnected in'),
+      );
+      shell.stop();
+    },
+  );
+
+  testWidgets(
+    'closing the window with «minimize to the tray» off: the vpn is disconnected, then the app quits',
+    (tester) async {
+      final (h, host, shell) = await _rig(
+        settings: const {'language': 'en', windowsCloseToTrayKey: 'false'},
+        service: connectedService,
+      );
+      await shell.start();
+      await tester.pumpAndSettle();
+      expect(host.closeToTray, [false]);
+      shell.onTrayCommand('close');
+      await tester.pumpAndSettle();
+      expect(h.service.callsOf(windowsUserA), contains('disconnect'));
+      expect(host.quits, 1);
+      expect(
+        _log(h.services),
+        contains(
+          'vpn disconnect: quitting the app (the window is closed without the tray)',
+        ),
+      );
+      shell.stop();
+    },
+  );
+
+  testWidgets(
+    'quit: the vpn is not disconnected — the app stays open, the window is shown with the error',
+    (tester) async {
+      final messages = <String>[];
+      final (h, host, shell) = await _rig(
+        service: (p) =>
+            connectedService(p)..disconnectFails = 'kill_switch_failed',
+        messages: messages,
+      );
+      await shell.start();
+      await tester.pumpAndSettle();
+      shell.onTrayCommand('quit');
+      await tester.pumpAndSettle();
+      expect(host.quits, 0);
+      expect(host.shown, 1);
+      expect(
+        messages.single,
+        startsWith(
+          'Could not disconnect VPN, so the app stays open: '
+          'The VPN could not turn its leak protection on or off',
+        ),
+      );
+      expect(
+        _log(h.services),
+        contains(
+          'quit (the tray menu «Quit»): the vpn is not disconnected (kill_switch_failed): the app stays open',
+        ),
+      );
+      shell.stop();
+    },
+  );
+
+  testWidgets(
+    'quit: the service does not disconnect in time — the app stays open with the error',
+    (tester) async {
+      final messages = <String>[];
+      final (h, host, shell) = await _rig(
+        service: (p) => connectedService(p)..disconnectHangs = true,
+        messages: messages,
+      );
+      await shell.start();
+      await tester.pumpAndSettle();
+      shell.onTrayCommand('quit');
+      await tester.pump();
+      // Второй запрос, пока первый ждёт, ничего не запускает.
+      shell.onTrayCommand('close');
+      await tester.pump(quitDisconnectWait + const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(host.quits, 0);
+      expect(host.shown, 1);
+      expect(
+        messages.single,
+        'Could not disconnect VPN, so the app stays open: '
+        'The VPN service is not responding. Restart the app.',
+      );
+      final text = _log(h.services);
+      expect(text, contains('while the app is already quitting'));
+      expect(
+        text,
+        contains(
+          'quit (the tray menu «Quit»): the vpn is not disconnected in 10 s (state connected): the app stays open',
+        ),
+      );
+      shell.stop();
+    },
+  );
+
+  testWidgets(
+    'quit: the vpn of another windows user is not disconnected, the app quits',
+    (tester) async {
+      final (h, host, shell) = await _rig(
+        service: (p) => connectedService(p)..owner = windowsUserB,
+      );
+      await shell.start();
+      await tester.pumpAndSettle();
+      shell.onTrayCommand('quit');
+      await tester.pumpAndSettle();
+      expect(h.service.callsOf(windowsUserA), isNot(contains('disconnect')));
+      expect(h.service.state, 'connected');
+      expect(host.quits, 1);
+      expect(
+        _log(h.services),
+        contains('set up by another windows user, it is not disconnected'),
+      );
+      shell.stop();
+    },
+  );
+
+  testWidgets('quit: the vpn is not connected — the app quits at once', (
+    tester,
+  ) async {
+    final (h, host, shell) = await _rig();
+    await shell.start();
+    shell.onTrayCommand('quit');
+    await tester.pumpAndSettle();
+    expect(h.service.callsOf(windowsUserA), isNot(contains('disconnect')));
+    expect(host.quits, 1);
+    expect(
+      _log(h.services),
+      contains('quit (the tray menu «Quit»): the vpn is not connected'),
+    );
+    shell.stop();
+  });
 }

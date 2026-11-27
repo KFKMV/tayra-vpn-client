@@ -12,6 +12,10 @@ class FakeShellHost extends WindowsShellHostApi {
   final notices = <(String, String)>[];
   final closeToTray = <bool>[];
 
+  /// Сколько раз интерфейс попросил закрыть приложение (quit) и показать окно (showWindow).
+  var quits = 0;
+  var shown = 0;
+
   /// Запись HKCU\…\Run «Tayra VPN» (null — нет) и отметка «выключено в Диспетчере задач».
   final run = <String, String>{};
   bool disabledByUser = false;
@@ -36,7 +40,10 @@ class FakeShellHost extends WindowsShellHostApi {
   Future<void> setCloseToTray(bool enabled) async => closeToTray.add(enabled);
 
   @override
-  Future<void> showWindow() async {}
+  Future<void> showWindow() async => shown++;
+
+  @override
+  Future<void> quit() async => quits++;
 
   @override
   Future<void> notify(String title, String body) async =>

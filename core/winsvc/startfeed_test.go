@@ -1,6 +1,7 @@
 package winsvc
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -113,6 +114,57 @@ func TestFeedStart(t *testing.T) {
 	}
 	if strings.Contains(text, "secret") {
 		t.Errorf("the log has the feed url: %s", text)
+	}
+}
+
+// TestFeedStartSizeLimit — стартовая лента ровно MaxStartFeedBytes принимается. Больше — start_feed_invalid, лента не
+// урезается и не сохраняется: base64 длиннее, чем у ленты предела (1 398 104 знака), — отказ до декодирования; base64 той
+// же длины (лента на 1–2 байта больше: «=» в конце меньше) — после декодирования, по настоящей длине ленты.
+func TestFeedStartSizeLimit(t *testing.T) {
+	r := newOwnerRig(t, feedOnce{})
+	a := r.client(Caller{User: userOwner, Session: 1})
+	url := "https://panel.example/sub/secret?format=native-v1"
+	if resp := a.call(MethodDeviceSet, DeviceSetParams{FeedURL: url}); resp.Error != nil {
+		t.Fatalf("device.set: %+v", resp.Error)
+	}
+	exp := time.Now().Add(10 * time.Minute).Unix()
+	// Образец ленты с пробелами в конце (JSON их допускает) до нужной длины.
+	padded := func(n int) []byte {
+		f := sampleFeed(t)
+		return append(f, bytes.Repeat([]byte(" "), n-len(f))...)
+	}
+	params := func(f []byte) FeedStartParams {
+		return FeedStartParams{Feed: base64.StdEncoding.EncodeToString(f), Expires: exp, Sig: signStartFeed(testFeedKey, url, exp, f)}
+	}
+	limit64 := base64.StdEncoding.EncodedLen(MaxStartFeedBytes)
+	for _, c := range []struct {
+		n    int
+		b64  int
+		want string
+	}{
+		{MaxStartFeedBytes + 1, limit64, "the start feed is 1048577 bytes, limit 1048576"},
+		{MaxStartFeedBytes + 2, limit64, "the start feed is 1048578 bytes, limit 1048576"},
+		{MaxStartFeedBytes + 3, limit64 + 4, "the start feed in base64 is 1398108 bytes: longer than 1398104"},
+	} {
+		p := params(padded(c.n))
+		if len(p.Feed) != c.b64 {
+			t.Fatalf("feed of %d bytes: base64 of %d, want %d", c.n, len(p.Feed), c.b64)
+		}
+		if resp := a.call(MethodFeedStart, p); resp.Error == nil || resp.Error.Code != CodeStartFeedInvalid ||
+			!strings.Contains(resp.Error.Message, c.want) {
+			t.Errorf("feed of %d bytes: %+v, want %q", c.n, resp.Error, c.want)
+		}
+	}
+	if st := r.m.Feed(); st.Body != nil {
+		t.Fatal("an oversized start feed is saved")
+	}
+	resp := a.call(MethodFeedStart, params(padded(MaxStartFeedBytes)))
+	var fv service.FeedView
+	if resp.Error != nil || json.Unmarshal(resp.Result, &fv) != nil || len(fv.Body) != MaxStartFeedBytes {
+		t.Fatalf("feed.start at the limit: %d bytes, %+v", len(fv.Body), resp.Error)
+	}
+	if text := r.log.text(); !strings.Contains(text, "feed.start refused: start_feed_invalid: the start feed in base64 is") {
+		t.Errorf("log: %s", text)
 	}
 }
 

@@ -1,7 +1,7 @@
 // Очистка журнала перед выгрузкой (Ф1-12, Ф1-13; VPN-system docs/19: параметры серверов не показываются и не
 // экспортируются, в том числе в диагностике). Журнал и так пишется без адресов, ключей и токенов (log.dart), а это —
-// вторая линия: всё, что похоже на адрес, ключ, токен, UUID, почту, MAC или имя хоста, заменяется пометкой вида
-// «[ipv4]». Виды — те же, что у панели (`redacted` в ответе POST /v1/devices/{id}/diagnostics): панель проверяет
+// вторая линия: всё, что похоже на адрес, ключ, токен, UUID, почту, MAC, имя хоста или имя личной папки в пути,
+// заменяется пометкой вида «[ipv4]». Виды — те же, что у панели (`redacted` в ответе POST /v1/devices/{id}/diagnostics): панель проверяет
 // журнал ещё раз, и если она что-то нашла, приложение пишет это в журнал — значит, здесь шаблон что-то пропустил.
 //
 // Чистый Dart: шаблоны проверяет test/redact_test.dart.
@@ -32,6 +32,8 @@ final _rules = <_Rule>[
   _Rule('url', RegExp(r'\b[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"<>]+')),
   // Почта — с буквенной зоной: «sing-box@v1.12.8» в пути модуля Go — не почта.
   _Rule('email', RegExp(r'[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)*\.[a-zA-Z]{2,63}\b')),
+  // Имя личной папки в пути — своя замена (_redactUserDirs), здесь только место в порядке правил.
+  _Rule('user', _userDir),
   _Rule('token', RegExp(r'\bBearer\s+\S+', caseSensitive: false)),
   _Rule(
     'uuid',
@@ -69,6 +71,81 @@ final _rules = <_Rule>[
     ),
   ),
 ];
+
+// Личные папки в путях (как redactUserDirs панели, VPN-system internal/clientreports, и userDirs ядра; примеры —
+// contract/redact/): имя пользователя Windows, Linux или macOS — персональные данные, а путь к файлу остаётся в
+// выгрузке (_keepHost). Имя папки сразу после «Users» или «home» в корне пути заменяется на [user]:
+// C:\Users\Eldar\AppData\Local\Tayra\Tayra.exe — C:\Users\[user]\AppData\Local\Tayra\Tayra.exe.
+//   - Корень — «/» или «\» после начала текста, пробела, кавычки, «(», «=», «[», «,», «:» (диск C:, C:/, \\?\C:\) или
+//     «$» (общий ресурс \\server\c$\Users\…); «Users» и «home» — в любом регистре, разделителей подряд — сколько угодно.
+//   - Имя — знаки, кроме разделителей, пробельных, скобок и запрещённых в именах Windows (" < > | : * ? [ ] ; , = +).
+//     Имя с пробелами («Eldar Ivanov») заменяется целиком, только если после него идёт разделитель пути или, у пути в
+//     двойных кавычках, закрывающая кавычка; иначе — до первого пробела. [user] сам не совпадает.
+//   - Остаются системные папки: Public, Default, Default User, All Users (Windows) и Shared (macOS).
+//   - C:\ProgramData\…, C:\Program Files\… и /data/user/0/… — не личные папки.
+final _userDir = RegExp(
+  r'''(?:^|[\t\n\v\f\r "'(=\[,:$])[\\/]+(?:users|home)[\\/]+([^\\/\t\n\v\f\r "<>|:*?\[\]();,=+]+)''',
+  caseSensitive: false,
+);
+
+/// Знаки, которых нет в имени личной папки (тот же набор, что в [_userDir]).
+const _notUserName = '\\/\t\n\v\f\r "<>|:*?[]();,=+';
+
+const _systemProfiles = {
+  'public',
+  'default',
+  'default user',
+  'all users',
+  'shared',
+};
+
+/// Конец имени, первое слово которого кончается в [j]: следующие слова через пробел входят в имя, только если за ними
+/// идёт разделитель пути или ([quoted] — путь в двойных кавычках) закрывающая кавычка.
+int _userNameEnd(String s, int j, bool quoted) {
+  var k = j;
+  while (k < s.length && s[k] == ' ') {
+    var w = k + 1;
+    while (w < s.length && !_notUserName.contains(s[w])) {
+      w++;
+    }
+    if (w == k + 1) break;
+    if (w < s.length &&
+        (s[w] == '\\' || s[w] == '/' || quoted && s[w] == '"')) {
+      return w;
+    }
+    k = w;
+  }
+  return j;
+}
+
+/// Путь, корень которого в s[i], начат двойной кавычкой: она есть в том же слове до корня.
+bool _quotedPath(String s, int i) {
+  for (var k = i; k >= 0 && !' \t\n\v\f\r'.contains(s[k]); k--) {
+    if (s[k] == '"') return true;
+  }
+  return false;
+}
+
+/// Имена личных папок пометкой [user] и сколько заменено.
+(String, int) _redactUserDirs(String s) {
+  final b = StringBuffer();
+  var prev = 0;
+  var n = 0;
+  for (final m in _userDir.allMatches(s)) {
+    final i = m.end - m[1]!.length;
+    if (i < prev) continue;
+    final j = _userNameEnd(s, m.end, _quotedPath(s, m.start));
+    if (_systemProfiles.contains(s.substring(i, j).toLowerCase())) continue;
+    b
+      ..write(s.substring(prev, i))
+      ..write('[user]');
+    prev = j;
+    n++;
+  }
+  if (n == 0) return (s, 0);
+  b.write(s.substring(prev));
+  return (b.toString(), n);
+}
 
 bool _notIpv6(Match match) {
   final m = match[0]!.split('%').first;
@@ -112,9 +189,10 @@ final _codeRefs = <RegExp>[
     '^[ \\t]*created by ($_goFunc(?:[ \\t]+in goroutine [0-9]+)?)[ \\t]*\$',
     multiLine: true,
   ),
-  // Путь к файлу: «/», «~/», «./», «../» или «C:\» в начале (не «//» — это адрес без схемы).
+  // Путь к файлу: «/», «~/», «./», «../» или «C:\» в начале (не «//» — это адрес без схемы); пометка [user]
+  // (_redactUserDirs) — часть пути.
   RegExp(
-    r'''(?:^|[\s"'(=\[,])((?:~|\.{1,2})?/[\w.@+~\\:-][\w.@+~/\\:-]*|[A-Za-z]:\\[\w.@+~/\\:-]*)''',
+    r'''(?:^|[\s"'(=\[,])((?:~|\.{1,2})?/(?:[\w.@+~\\:-]|\[user\])(?:[\w.@+~/\\:-]|\[user\])*|[A-Za-z]:\\(?:[\w.@+~/\\:-]|\[user\])*)''',
   ),
 ];
 
@@ -134,12 +212,12 @@ final _throwable = RegExp(
 /// Разделяемая библиотека (libbox.so): .so — и зона Сомали, поэтому только с lib в начале.
 final _sharedLib = RegExp(r'^lib[\w+-]*\.so$', caseSensitive: false);
 
-/// Последняя часть имени, при которой «a.b» — файл, а не хост (как FileExtensions панели). Только то, что не зона
-/// DNS: .so (Сомали) и .zip (gTLD) — настоящие зоны, их здесь нет.
-final _fileExtensions =
-    'apk conf dart dat db go gz java js json kt kts log toml txt xml yaml yml'
-        .split(' ')
-        .toSet();
+/// Последняя часть имени, при которой «a.b» — файл, а не хост (как FileExtensions панели; без учёта регистра). Только
+/// то, что не зона DNS: .so (Сомали), .zip и .app (gTLD) — настоящие зоны, их здесь нет. exe, dll и msi — файлы
+/// Windows (Tayra.exe, wintun.dll; решение владельца 03.11.2026).
+final _fileExtensions = 'apk conf dart dat db dll exe go gz java js json kt kts log msi toml txt xml yaml yml'
+    .split(' ')
+    .toSet();
 
 final _identChar = RegExp(r'[\w$]');
 
@@ -165,11 +243,17 @@ bool _keepHost(Match m, List<(int, int)> code) {
   return _fileExtensions.contains(lower.substring(lower.lastIndexOf('.') + 1));
 }
 
-/// Заменяет в [input] адреса, ключи, токены, UUID, почту, MAC и имена хостов пометками `[вид]`.
+/// Заменяет в [input] адреса, ключи, токены, UUID, почту, MAC, имена хостов и личных папок пометками `[вид]`.
 Redacted redactLog(String input) {
   var text = input;
   final counts = <String, int>{};
   for (final r in _rules) {
+    if (r.kind == 'user') {
+      final (out, n) = _redactUserDirs(text);
+      text = out;
+      if (n > 0) counts['user'] = (counts['user'] ?? 0) + n;
+      continue;
+    }
     // Записи кода и пути — по тексту перед заменой имён хостов (адреса и ключи в нём уже заменены).
     final spans = r.kind == 'host' ? _codeSpans(text) : const <(int, int)>[];
     text = text.replaceAllMapped(r.pattern, (m) {

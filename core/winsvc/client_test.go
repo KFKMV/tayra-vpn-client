@@ -83,7 +83,8 @@ func TestDefaultsInLog(t *testing.T) {
 	}
 	text := strings.Join(c.LogLines(), "\n")
 	for _, want := range []string{"1048576 bytes per file", "3 old files kept", "hello within 5s",
-		"frame limits: service 16777216 bytes, hello 4096", "requests 16384 (feed.start 12582912)", "16777216 bytes for request bodies of all connections, body within 10s",
+		"frame limits: service 16777216 bytes, hello 4096", "requests 16384 (feed.start 2097152, its feed 1048576 after base64)",
+		"4194304 bytes for request bodies of all connections, body within 10s",
 		CmdPipe, EventsPipe, "build " + Build, "ipc protocol 1"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("log lines lack %q:\n%s", want, text)

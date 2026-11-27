@@ -19,7 +19,10 @@ import java.util.UUID
 //   - «Авто» откладывает входы, которых касается вывод (affected ядра): «IP или порт» и «замедление» — тот же адрес и
 //     транспорт (другая нода или вход другого адреса, например через CDN, идут раньше), «одно имя», «метка ноды»,
 //     «зона по SNI» — то же имя, метка или зона (раньше идёт другой профиль); отложенный вход не исключён: если других
-//     нет, подключаемся к нему.
+//     нет, подключаемся к нему; «протокол узнан и оборван» — тот же профиль на любой ноде (раньше идёт другой профиль);
+//   - что видит пользователь ([BlockNotices]): не больше одного итога на отказ; «не определено» — только если отказ
+//     кончился отказом подключения; «IP или порт» — только если повторился (см. [BlockCheckParams.ipPortRepeatMinMillis]).
+//     Журнал службы и отчёт панели получают каждый итог.
 
 /**
  * Параметры проверок — явные значения (docs/07, «Проверки блокировок»); служба пишет их в журнал при запуске
@@ -49,8 +52,17 @@ data class BlockCheckParams(
     val verdictTtlMillis: Long,
     /** Сколько итогов ждёт отправки интерфейсом (очередь отчётов — в интерфейсе, block_report_queue.dart). */
     val maxPendingReports: Int,
+    /**
+     * «IP или порт» показывается, только если тот же вход (или вход, которого касался прошлый вывод) на сети того же
+     * типа получил его снова не раньше чем через это время после первого ([BlockNotices]): один сбой мобильной сети на
+     * несколько минут — не блокировка адреса (полевой отчёт 12.11.2026).
+     */
+    val ipPortRepeatMinMillis: Long,
+    /** …и не позже этого: первый вывод старше — забыт, новый снова считается первым. */
+    val ipPortRepeatMaxMillis: Long,
 ) {
     init {
+        require(ipPortRepeatMinMillis in 0 until ipPortRepeatMaxMillis) { "ip_port repeat window" }
         require(timeoutMillis in 100..60_000) { "timeoutMillis" }
         require(transferTimeoutMillis in 100..120_000 && stallMillis in 50 until transferTimeoutMillis) { "transfer timing" }
         require(perEntryIntervalMillis > 0 && verdictTtlMillis > 0) { "intervals must be positive" }
@@ -74,7 +86,8 @@ data class BlockCheckParams(
             "block_check_stall_ms=$stallMillis block_check_transfer_timeout_ms=$transferTimeoutMillis " +
             "block_check_interval_s=${perEntryIntervalMillis / 1000} block_check_max_per_event=$maxPerEvent " +
             "block_check_max_queued=$maxQueued block_verdict_ttl_s=${verdictTtlMillis / 1000} " +
-            "block_reports_pending_max=$maxPendingReports"
+            "block_reports_pending_max=$maxPendingReports block_ip_port_repeat_min_s=${ipPortRepeatMinMillis / 1000} " +
+            "block_ip_port_repeat_max_s=${ipPortRepeatMaxMillis / 1000}"
 
     companion object {
         /**
@@ -83,7 +96,8 @@ data class BlockCheckParams(
          * туннеле, решение Д8; зоны имён нод и так в Cloudflare — нового имени третьей стороне не уходит); проверка 6 —
          * 256 КиБ с speed.cloudflare.com (отдаёт ровно столько байт, сколько попросили), «заморозка» — 4 с без данных,
          * срок — 15 с; один набор на вход за 30 мин, 3 входа за отказ, 3 в очереди; вывод живёт 30 мин; 20 итогов ждут
-         * интерфейс.
+         * интерфейс; «IP или порт» показывается, если повторился через 10 мин – 2 ч (короткий сбой сети проходит
+         * быстрее, а повтор того же входа на той же сети раньше чем через 30 мин бывает только после смены сети).
          */
         val DEFAULT = BlockCheckParams(
             timeoutMillis = 5_000,
@@ -98,6 +112,8 @@ data class BlockCheckParams(
             maxQueued = 3,
             verdictTtlMillis = 1_800_000,
             maxPendingReports = 20,
+            ipPortRepeatMinMillis = 600_000,
+            ipPortRepeatMaxMillis = 7_200_000,
         )
     }
 }
@@ -109,9 +125,12 @@ object BlockVerdict {
     const val NODE_LABEL = "node_label"
     const val SNI_ZONE = "sni_zone"
     const val THROTTLING = "throttling"
+
+    /** TCP и рукопожатие TLS проходят, передачу через вход обрывают: DPI узнал протокол (core/blockcheck). */
+    const val PROTOCOL_RESET = "protocol_reset"
     const val UNDETERMINED = "undetermined"
 
-    val ALL = setOf(IP_PORT, ONE_NAME, NODE_LABEL, SNI_ZONE, THROTTLING, UNDETERMINED)
+    val ALL = setOf(IP_PORT, ONE_NAME, NODE_LABEL, SNI_ZONE, THROTTLING, PROTOCOL_RESET, UNDETERMINED)
 
     /** Код записи журнала переключений и текста интерфейса: `block_<вывод>`. */
     fun code(verdict: String): String = "block_$verdict"
@@ -246,6 +265,113 @@ class BlockVerdicts(private val params: BlockCheckParams) {
         .filter { now - it.at < params.verdictTtlMillis && it.result.verdict != BlockVerdict.UNDETERMINED }
         .flatMap { it.result.affected }
         .toSet()
+}
+
+/** Где подключение, когда пришёл итог проверок: от этого зависит, показывать ли «не определено». */
+enum class BlockShowState {
+    /** Подключено (в том числе идёт проверка): через другой вход всё работает. */
+    CONNECTED,
+
+    /** Подключение, замер, подбор, переподключение: чем кончится отказ, ещё не известно. */
+    BUSY,
+
+    /** Отказ подключения: пользователю нужно объяснение. */
+    FAILED,
+
+    /** VPN выключен или выключается. */
+    OFF,
+    ;
+
+    companion object {
+        fun of(s: VpnState): BlockShowState = when (s) {
+            is VpnState.Connected, is VpnState.Checking -> CONNECTED
+            VpnState.Connecting, VpnState.Probing, VpnState.Selecting, VpnState.Reconnecting -> BUSY
+            is VpnState.Failed -> FAILED
+            VpnState.Disconnected, VpnState.Disconnecting -> OFF
+        }
+    }
+}
+
+/** Решение [BlockNotices] об итоге проверок. */
+sealed interface BlockShow {
+    /** Показать: запись журнала переключений и текст под ошибкой на главном экране. */
+    data object Show : BlockShow
+
+    /** Отложить до конца отказа: показать, если он кончится отказом подключения ([BlockNotices.claim]). */
+    data class Hold(val why: String) : BlockShow
+
+    /** Не показывать; [why] — в журнал службы. */
+    data class Hide(val why: String) : BlockShow
+}
+
+/**
+ * Что из итогов проверок видит пользователь (docs/07, «Проверки блокировок: что видно пользователю»). Журнал службы,
+ * выводы для «Авто» и отчёт панели получают каждый итог; правило решает только запись журнала переключений и текст
+ * на главном экране. Полевые отчёты 11–12.11.2026: после удачного переключения подряд шли три «Не удалось понять…»
+ * о других входах подбора, а «Похоже, провайдер блокирует адрес сервера» — после одного десятиминутного сбоя сети.
+ *
+ * Правила по порядку:
+ *  1. «IP или порт» в первый раз (для входа и сети этого типа) не показывается: показывается повтор не раньше
+ *     [BlockCheckParams.ipPortRepeatMinMillis] и не позже [BlockCheckParams.ipPortRepeatMaxMillis] после первого;
+ *  2. один отказ ([episode]: отказ при подключении или в проверке вместе с подбором после него) — не больше одного
+ *     показанного итога;
+ *  3. «не определено»: подключено — не показывается (делать пользователю нечего); подключение ещё решается —
+ *     откладывается до конца отказа (показывается, только если он кончился отказом); VPN выключен — не показывается;
+ *  4. остальное показывается.
+ *
+ * Не потокобезопасен: главный поток службы.
+ */
+class BlockNotices(private val params: BlockCheckParams) {
+    private data class IpPort(val firstAt: Long)
+
+    /** Первый не показанный «IP или порт» по «вход|тип сети» (и по входам, которых он касался). */
+    private val ipPortFirst = mutableMapOf<String, IpPort>()
+
+    /** Отказы, по которым итог уже показан (последние [EPISODES_KEPT]). */
+    private val shownEpisodes = ArrayDeque<Long>()
+
+    fun decide(r: BlockCheckResult, episode: Long, state: BlockShowState, networkType: String, now: Long): BlockShow {
+        if (r.verdict == BlockVerdict.IP_PORT) {
+            ipPortFirst.entries.removeAll { now - it.value.firstAt > params.ipPortRepeatMaxMillis }
+            val keys = (listOf(r.key) + r.affected).distinct().map { "$it|$networkType" }
+            val first = keys.mapNotNull { ipPortFirst[it] }.minByOrNull { it.firstAt }
+            when {
+                first == null -> {
+                    for (k in keys) ipPortFirst[k] = IpPort(now)
+                    return BlockShow.Hide(
+                        "first ip_port on $networkType: shown if it repeats in ${params.ipPortRepeatMinMillis / 60_000}-" +
+                            "${params.ipPortRepeatMaxMillis / 60_000} min (block_ip_port_repeat_min_s)",
+                    )
+                }
+                now - first.firstAt < params.ipPortRepeatMinMillis ->
+                    return BlockShow.Hide("ip_port repeated after ${(now - first.firstAt) / 1000} s only: not yet shown")
+            }
+        }
+        if (episode in shownEpisodes) return BlockShow.Hide("one message per failure: this failure already has one")
+        if (r.verdict == BlockVerdict.UNDETERMINED) {
+            when (state) {
+                BlockShowState.CONNECTED -> return BlockShow.Hide("connected: the cause is not found and there is nothing to do")
+                BlockShowState.OFF -> return BlockShow.Hide("the vpn is off")
+                BlockShowState.BUSY -> return BlockShow.Hold("the failure is not over: shown only if the vpn fails")
+                BlockShowState.FAILED -> Unit
+            }
+        }
+        claim(episode)
+        return BlockShow.Show
+    }
+
+    /** Показать итог отказа [episode], если по нему ещё ничего не показано: true — показать (отказ теперь занят). */
+    fun claim(episode: Long): Boolean {
+        if (episode in shownEpisodes) return false
+        shownEpisodes.addLast(episode)
+        while (shownEpisodes.size > EPISODES_KEPT) shownEpisodes.removeFirst()
+        return true
+    }
+
+    companion object {
+        /** Сколько последних отказов помнить: итоги идут по одному за раз, старше пары отказов их не бывает. */
+        const val EPISODES_KEPT = 16
+    }
 }
 
 /** Тип сети отчёта (BlockReport.network_type) по типу сети службы (Underlying: wifi, cellular, ethernet, other). */

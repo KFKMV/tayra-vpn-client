@@ -68,6 +68,8 @@ type blockTarget struct {
 	blockcheck.Target
 	key  string
 	node string
+	// profile — профиль ленты (trojan, anytls, ss_shadowtls…): «протокол узнан и оборван» касается всех входов профиля.
+	profile string
 }
 
 // BlockCheck — проверки блокировки входа key мимо туннеля (сокеты защищает Platform, DNS — сеть телефона) и вывод.
@@ -82,14 +84,14 @@ func (t *Tunnel) BlockCheck(ctx context.Context, key string, o blockcheck.Option
 	var all []blockTarget
 	for _, x := range t.entries {
 		if x.server.IsValid() {
-			all = append(all, blockTarget{Target: targetOf(x), key: x.Key, node: x.Node})
+			all = append(all, blockTarget{Target: targetOf(x), key: x.Key, node: x.Node, profile: x.Profile})
 		}
 	}
 	box, tag, host := t.box, e.tag, e.ep.Endpoint.Host
 	closed := t.closed
 	t.mu.Unlock()
 
-	target := blockTarget{Target: targetOf(e), key: key, node: e.Node}
+	target := blockTarget{Target: targetOf(e), key: key, node: e.Node, profile: e.Profile}
 	target.OtherZone = otherZone(target, all)
 	env := blockcheck.Env{
 		DialTCP: func(ctx context.Context, a netip.AddrPort) (net.Conn, error) {
@@ -179,7 +181,8 @@ func otherZone(t blockTarget, all []blockTarget) string {
 }
 
 // affected — входы, которых касается вывод (сам вход — всегда): «IP или порт» и «замедление» — тот же IP и
-// транспорт; «одно имя» — то же имя; «метка ноды» — та же метка и зона; «зона по SNI» — та же зона.
+// транспорт; «одно имя» — то же имя; «метка ноды» — та же метка и зона; «зона по SNI» — та же зона; «протокол узнан
+// и оборван» — тот же профиль на любой ноде (DPI узнаёт протокол по поведению, а не по адресу или имени).
 func affected(verdict string, t blockTarget, all []blockTarget) []string {
 	label, zone, _ := blockcheck.SplitPanelName(t.ServerName)
 	match := func(x blockTarget) bool {
@@ -193,6 +196,8 @@ func affected(verdict string, t blockTarget, all []blockTarget) []string {
 			return ok && xl == label && xz == zone
 		case blockcheck.VerdictSNIZone:
 			return ok && xz == zone
+		case blockcheck.VerdictProtocolReset:
+			return t.profile != "" && x.profile == t.profile
 		}
 		return false
 	}

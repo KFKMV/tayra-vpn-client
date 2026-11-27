@@ -204,7 +204,9 @@ func (t *Tunnel) Status() (out string, err error) {
 	return string(b), nil
 }
 
-// SetNetwork — сеть телефона сменилась: имя и индекс интерфейса, тип (wifi, cellular, ethernet, other).
+// SetNetwork — сеть телефона сменилась: имя и индекс интерфейса, тип (wifi, cellular, ethernet, other). Ядро заново
+// проверяет IPv6 новой сети и при смене шлюза IPv6 перезапускает sing-box на той же копии TUN (tunnel.Tunnel.SetNetwork);
+// ошибка — служба поднимает ядро заново (replaceTunnel).
 func (t *Tunnel) SetNetwork(name string, index int32, kind string) (err error) {
 	defer recoverTo(&err, "set network")
 	return t.t.SetNetwork(tunnel.NetworkOptions{Name: name, Index: int(index), Type: kind})

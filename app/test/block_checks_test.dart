@@ -174,6 +174,30 @@ void main() {
     );
   });
 
+  // Панель пока не принимает protocol_reset (VPN-system clientreports.Verdicts): отчёт уходит с undetermined и
+  // строкой в журнале, проверки — как есть; иначе панель отклонила бы его целиком.
+  test(
+    'protocol_reset goes to the panel as undetermined until it accepts it',
+    () async {
+      src.items.add(pending('r1', verdict: 'protocol_reset'));
+      final r = await intake.take(deviceId: 11, feed: feed(), reportsOn: true);
+      expect(r.queued, 1);
+      final q = queued();
+      expect(q.single['verdict'], 'undetermined');
+      expect((q.single['checks'] as List)[1], {
+        'check': 2,
+        'result': 'reset',
+        'ms': 102,
+      });
+      expect(
+        log.entries.map((e) => e.message),
+        contains(
+          'block report r1: verdict protocol_reset is sent as undetermined: the panel does not accept it yet (checks 1-6 as they are)',
+        ),
+      );
+    },
+  );
+
   test('verdict texts and journal codes in ru', () {
     final l = ru();
     expect(
@@ -183,6 +207,15 @@ void main() {
     expect(vpnErrorText(l, 'block_sni_zone'), contains('группу имён'));
     expect(
       blockAdviceText(l, 'node_label'),
+      'Выберите другой протокол или «Авто».',
+    );
+    // Полевые отчёты 11–12.11.2026: рукопожатие проходит, передачу обрывают — протокол узнан.
+    expect(
+      vpnErrorText(l, 'block_protocol_reset'),
+      'Похоже, провайдер распознаёт и обрывает этот протокол',
+    );
+    expect(
+      blockAdviceText(l, 'protocol_reset'),
       'Выберите другой протокол или «Авто».',
     );
     expect(blockVerdictText(l, 'future_verdict'), l.blockVerdictUndetermined);

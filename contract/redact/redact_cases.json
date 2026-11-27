@@ -51,6 +51,26 @@
     {"name": "ipv6 in brackets", "input": "dial [2001:db8::1]:443", "expected": "dial [[ipv6]]:443", "counts": {"ipv6": 1}},
     {"name": "ipv6 with zone", "input": "route via fe80::1%wlan0", "expected": "route via [ipv6]"},
     {"name": "versions and time kept", "input": "12:01:02.123 sing-box 1.10.1, go1.26.9, retry 3 of 5", "expected": "12:01:02.123 sing-box 1.10.1, go1.26.9, retry 3 of 5", "counts": {}},
-    {"name": "email", "input": "user Ann.B@Example.COM", "expected": "user [email]"}
+    {"name": "email", "input": "user Ann.B@Example.COM", "expected": "user [email]"},
+    {"name": "windows file names", "input": "start tayra-service.exe and Tayra.exe; WINTUN.DLL; setup.MSI", "expected": "start tayra-service.exe and Tayra.exe; WINTUN.DLL; setup.MSI", "counts": {}},
+    {"name": "app and zip are real zones", "input": "resolve edge.example.app and x.zip", "expected": "resolve [host] and [host]", "counts": {"host": 2}},
+    {"name": "installer url with an extension", "input": "download https://dl.example.com/tayra-setup.exe failed", "expected": "download [url] failed", "counts": {"url": 1}},
+    {"name": "installer url with an ip", "input": "GET http://1.2.3.4/x.msi", "expected": "GET [url]", "counts": {"url": 1}},
+    {"name": "key before a file extension", "input": "run BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc.exe", "expected": "run [key].exe", "counts": {"key": 1}},
+    {"name": "ip before a file extension", "input": "copy 203.0.113.7.dll", "expected": "copy [ipv4].dll", "counts": {"ipv4": 1}},
+    {"name": "windows profile folder", "input": "open C:\\Users\\Eldar\\AppData\\Local\\Tayra\\Tayra.exe: access denied", "expected": "open C:\\Users\\[user]\\AppData\\Local\\Tayra\\Tayra.exe: access denied", "counts": {"user": 1}},
+    {"name": "windows profile folder, any case, forward slashes", "input": "load c:/users/eldar/Tayra/x.log and C:\\USERS\\ELDAR\\x.log", "expected": "load c:/users/[user]/Tayra/x.log and C:\\USERS\\[user]\\x.log", "counts": {"user": 2}},
+    {"name": "quoted profile folder with a space", "input": "open \"C:\\Users\\Eldar Ivanov\\AppData\\Local\\Tayra\\service.log\" failed", "expected": "open \"C:\\Users\\[user]\\AppData\\Local\\Tayra\\service.log\" failed", "counts": {"user": 1}},
+    {"name": "quoted profile folder with a space at the end", "input": "open \"C:\\Users\\Eldar Ivanov\" failed", "expected": "open \"C:\\Users\\[user]\" failed", "counts": {"user": 1}},
+    {"name": "profile folder at the end of a path", "input": "profile C:\\Users\\Eldar not found", "expected": "profile C:\\Users\\[user] not found", "counts": {"user": 1}},
+    {"name": "two profile folders in a line", "input": "copy C:\\Users\\Eldar to C:\\Users\\Ann\\x.txt", "expected": "copy C:\\Users\\[user] to C:\\Users\\[user]\\x.txt", "counts": {"user": 2}},
+    {"name": "extended-length profile path", "input": "load \\\\?\\C:\\Users\\Eldar\\AppData\\Local\\Tayra\\Tayra.exe", "expected": "load \\\\?\\C:\\Users\\[user]\\AppData\\Local\\Tayra\\Tayra.exe", "counts": {"user": 1}},
+    {"name": "profile path in json", "input": "{\"path\":\"C:\\\\Users\\\\Eldar\\\\AppData\\\\Local\"}", "expected": "{\"path\":\"C:\\\\Users\\\\[user]\\\\AppData\\\\Local\"}", "counts": {"user": 1}},
+    {"name": "profile folder on an admin share", "input": "open \\\\pc\\c$\\Users\\Eldar\\Desktop\\x.txt", "expected": "open \\\\pc\\c$\\Users\\[user]\\Desktop\\x.txt", "counts": {"user": 1}},
+    {"name": "linux home folder", "input": "read /home/eldar/.config/tayra.app/settings: not found", "expected": "read /home/[user]/.config/tayra.app/settings: not found", "counts": {"user": 1}},
+    {"name": "macos home folder", "input": "open /Users/eldar/Desktop/tayra.log", "expected": "open /Users/[user]/Desktop/tayra.log", "counts": {"user": 1}},
+    {"name": "system profile folders kept", "input": "C:\\Users\\Public\\Documents\\x.txt C:\\Users\\Default\\NTUSER.DAT \"C:\\Users\\All Users\\x.txt\" /Users/Shared/x.log", "expected": "C:\\Users\\Public\\Documents\\x.txt C:\\Users\\Default\\NTUSER.DAT \"C:\\Users\\All Users\\x.txt\" /Users/Shared/x.log", "counts": {}},
+    {"name": "program folders kept", "input": "C:\\Program Files\\Tayra\\tayra-service.exe and C:\\ProgramData\\Tayra\\state\\x.db", "expected": "C:\\Program Files\\Tayra\\tayra-service.exe and C:\\ProgramData\\Tayra\\state\\x.db", "counts": {}},
+    {"name": "redacted profile folder is not redacted again", "input": "open C:\\Users\\[user]\\AppData and /home/[user]/x.log", "expected": "open C:\\Users\\[user]\\AppData and /home/[user]/x.log", "counts": {}}
   ]
 }

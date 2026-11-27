@@ -16,7 +16,11 @@ import 'account_controller.dart';
 ///   переход (решение — docs/07);
 /// - [viaTunnel] — VPN поднят этим путём, и API снова отвечает через туннель (пакет приложения всегда в TUN —
 ///   `TayraVpnService.applyApps`). Адреса, полученные так из `GET /v1/config`, сохраняются ([AccountController.loadConfig]):
-///   новые резервные домены доходят до приложения, даже когда все старые заблокированы.
+///   новые резервные домены доходят до приложения, даже когда все старые заблокированы;
+/// - [blockedLocally] — ни один адрес API не ответил, VPN не подключён, а служба (Windows, проверка сети мимо
+///   туннеля, [DirectNetCheck]) видит, что маршрут и DNS есть, а TCP не открывается ни к одному хосту: соединения
+///   блокирует программа на компьютере (kill switch другого VPN, межсетевой экран; полевой отчёт 07.11.2026). Экран
+///   объясняет это вместо «Сервис недоступен из этой сети» (код `direct_tcp_blocked`, docs/05-errors.md).
 class ApiRoute extends ChangeNotifier {
   ApiRoute({
     required this.api,
@@ -24,10 +28,11 @@ class ApiRoute extends ChangeNotifier {
     required this.account,
     required this.log,
   }) {
-    api.endpoints.onChanged = notifyListeners;
-    api.subEndpoints?.onChanged = notifyListeners;
+    api.endpoints.onChanged = _changed;
+    api.subEndpoints?.onChanged = _changed;
     vpn.addListener(_onVpn);
-    account.addListener(notifyListeners);
+    vpn.directNet.addListener(_changed);
+    account.addListener(_changed);
   }
 
   final TayraApi api;
@@ -37,6 +42,7 @@ class ApiRoute extends ChangeNotifier {
 
   var _pending = false;
   var _viaTunnel = false;
+  var _blockedNoted = false;
 
   /// Адреса подписок перебирает служба :vpn (лента — у неё): её пометка приходит с лентой.
   bool get usingReserve => api.endpoints.usingReserve || account.feedViaReserve;
@@ -51,6 +57,30 @@ class ApiRoute extends ChangeNotifier {
       account.feedBody != null &&
       !_pending &&
       !_vpnActive(vpn.value.state);
+
+  /// Соединения закрыты программой на компьютере (см. описание класса); имена программ — в
+  /// [DirectNetCheck.blockers] (`vpn.directNet`).
+  bool get blockedLocally =>
+      api.endpoints.allFailed &&
+      !_vpnActive(vpn.value.state) &&
+      vpn.directNet.value?.result == DirectNetResult.tcpBlocked;
+
+  /// Смена адресов, аккаунта или итога проверки сети: переход в [blockedLocally] и обратно — строкой журнала.
+  void _changed() {
+    final blocked = blockedLocally;
+    if (blocked != _blockedNoted) {
+      _blockedNoted = blocked;
+      if (blocked) {
+        log.warn(
+          'api: no address answers and the vpn service sees tcp blocked on this computer '
+          '(${vpn.directNet.value}): the screen explains it (direct_tcp_blocked)',
+        );
+      } else {
+        log.info('api: the local tcp block is no longer shown');
+      }
+    }
+    notifyListeners();
+  }
 
   static bool _vpnActive(VpnStateKind s) =>
       s != VpnStateKind.disconnected && s != VpnStateKind.failed;
@@ -92,7 +122,7 @@ class ApiRoute extends ChangeNotifier {
       _viaTunnel = false;
       log.info('api: vpn is off: requests go directly again');
     }
-    notifyListeners();
+    _changed();
   }
 
   /// Повтор через туннель. Каждая ошибка — строка в журнале: экран покажет то, что загрузилось, а [offered] снова
@@ -113,7 +143,8 @@ class ApiRoute extends ChangeNotifier {
   @override
   void dispose() {
     vpn.removeListener(_onVpn);
-    account.removeListener(notifyListeners);
+    vpn.directNet.removeListener(_changed);
+    account.removeListener(_changed);
     super.dispose();
   }
 }

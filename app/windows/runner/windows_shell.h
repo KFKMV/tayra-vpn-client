@@ -49,6 +49,7 @@ class WindowsShell : public tayra::WindowsShellHostApi {
       const tayra::TrayView& view) override;
   std::optional<tayra::FlutterError> SetCloseToTray(bool enabled) override;
   std::optional<tayra::FlutterError> ShowWindow() override;
+  std::optional<tayra::FlutterError> Quit() override;
   std::optional<tayra::FlutterError> Notify(const std::string& title,
                                             const std::string& body) override;
   tayra::ErrorOr<tayra::RunEntry> ReadRunEntry(
@@ -66,6 +67,11 @@ class WindowsShell : public tayra::WindowsShellHostApi {
   void ShowMenu(int x, int y);
   // Событие интерфейсу (после Start); до него и при отказе — только отладочный вывод.
   void SendCommand(const std::string& command);
+  // «Закрыть приложение» из трея (quit) или закрытие окна без трея (close): интерфейс отключает VPN и вызывает Quit.
+  // Интерфейс не готов или команду не принял — закрытие сразу, без отключения (отладочный вывод с причиной).
+  void AskAppToQuit(const std::string& command);
+  // Закрыть окно и выйти (WM_CLOSE с quitting_).
+  void QuitNow();
   void ReportError(const std::string& place, const std::string& message);
 
   HWND window_;
@@ -74,8 +80,9 @@ class WindowsShell : public tayra::WindowsShellHostApi {
   bool events_ready_ = false;
   std::function<void()> on_shown_;
 
-  // Закрытие окна прячет его в трей. До первой передачи настройки интерфейсом — значение по умолчанию настройки
-  // windows_close_to_tray (true, local_settings.dart), строка отладочного вывода при первом закрытии.
+  // Закрытие окна прячет его в трей (иначе — закрытие приложения через интерфейс, AskAppToQuit). До первой передачи
+  // настройки интерфейсом — значение по умолчанию настройки windows_close_to_tray (true, local_settings.dart), строка
+  // отладочного вывода при первом закрытии.
   bool close_to_tray_ = true;
   bool close_to_tray_from_app_ = false;
   bool quitting_ = false;

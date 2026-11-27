@@ -116,7 +116,7 @@ class TrayView {
   bool toggle_enabled() const;
   void set_toggle_enabled(bool value_arg);
 
-  // «Закрыть интерфейс (VPN продолжит работать)».
+  // «Закрыть приложение»: интерфейс отключает VPN этого пользователя и закрывается ([WindowsShellHostApi.quit]).
   const std::string& quit_label() const;
   void set_quit_label(std::string_view value_arg);
 
@@ -243,9 +243,13 @@ class WindowsShellHostApi {
   virtual ErrorOr<ShellStart> Start() = 0;
   // Значок трея: первый вызов добавляет его (NIM_ADD), следующие меняют. Отказ — `tray_unavailable`.
   virtual std::optional<FlutterError> SetTray(const TrayView& view) = 0;
-  // Закрытие окна: true — окно прячется в трей, false — интерфейс закрывается. VPN не отключается ни в том, ни в другом
-  // случае (его держит служба).
+  // Закрытие окна: true — окно прячется в трей; false — закрытие окна закрывает приложение: раннер не закрывается
+  // сам, а сообщает интерфейсу ([WindowsShellEvents.onTrayCommand] `close`), интерфейс отключает VPN и вызывает [quit].
   virtual std::optional<FlutterError> SetCloseToTray(bool enabled) = 0;
+  // Закрыть приложение: окно закрывается, процесс интерфейса выходит. Интерфейс вызывает его после «Закрыть
+  // приложение» в трее или закрытия окна без трея, когда VPN этого пользователя отключён (или отключать нечего, или VPN
+  // настроил другой пользователь Windows). Служба TayraVpn продолжает работать: это служба Windows.
+  virtual std::optional<FlutterError> Quit() = 0;
   // Показать окно и вывести его вперёд.
   virtual std::optional<FlutterError> ShowWindow() = 0;
   // Уведомление Windows от значка трея (Windows 10 и 11 показывают его как всплывающее уведомление; учитывает «Не
@@ -285,8 +289,10 @@ class WindowsShellEvents {
     ::flutter::BinaryMessenger* binary_messenger,
     const std::string& message_channel_suffix);
   static const ::flutter::StandardMessageCodec& GetCodec();
-  // Пункт меню трея или нажатие на значок: `toggle` («Подключить»/«Отключить»), `shown` (окно показано из трея или вторым
-  // запуском). «Открыть» и «Закрыть интерфейс» раннер выполняет сам и сообщает этим же событием (`open`, `quit`).
+  // Пункт меню трея или нажатие на значок: `toggle` («Подключить»/«Отключить»), `quit` («Закрыть приложение»), `close`
+  // (окно закрыто крестиком или Alt+F4, а прятать в трей нельзя: настройка выключена или значка нет). На `quit` и
+  // `close` раннер не закрывается сам: интерфейс отключает VPN и вызывает [WindowsShellHostApi.quit]. «Открыть» раннер
+  // выполняет сам и сообщает этим же событием (`open`).
   void OnTrayCommand(
     const std::string& command,
     std::function<void(void)>&& on_success,

@@ -241,15 +241,19 @@ func Start(ctx context.Context, fd int, feed []byte, o Options, p Platform) (*Tu
 		closeErr := t.closeOutbounds()
 		return nil, errors.Join(err, closeErr)
 	}
+	// IPv6 мимо туннеля — до сборки конфига: от него зависят правила шлюза IPv6 (singbox.IPv6Gate).
+	direct6, why6 := probeDirectIPv6(ctx, p)
+	t.spec.DirectIPv6 = direct6
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if err := t.startBox(ctx, sel); err != nil {
 		closeErr := t.closeOutbounds()
 		return nil, errors.Join(err, closeErr)
 	}
-	p.Log(engine.LevelInfo, fmt.Sprintf("tunnel started: endpoints=%d selected=%s profile=%s engine=%s adapter=%s ipv6=%t direct_aaaa=%s dns=%s blocked_apps=%d through_tayra=%s",
-		len(t.spec.Entries), sel.Key, sel.Profile, sel.Engine, sel.adapter, t.spec.IPv6, singbox.DirectAAAA(t.spec), dns.Type, len(t.spec.Blocked),
-		throughTayra(t.spec.Direct)))
+	p.Log(engine.LevelInfo, fmt.Sprintf("tunnel started: endpoints=%d selected=%s profile=%s engine=%s adapter=%s ipv6=%t direct_aaaa=%s ipv6_outside=%t ipv6_gate=%s dns=%s blocked_apps=%d through_tayra=%s",
+		len(t.spec.Entries), sel.Key, sel.Profile, sel.Engine, sel.adapter, t.spec.IPv6, singbox.DirectAAAA(t.spec),
+		t.spec.DirectIPv6, singbox.IPv6Gate(t.spec), dns.Type, len(t.spec.Blocked), throughTayra(t.spec.Direct)))
+	p.Log(engine.LevelInfo, "tunnel start: "+directIPv6Line(t.spec, why6))
 	return t, nil
 }
 
@@ -424,19 +428,13 @@ func (t *Tunnel) Select(key string) error {
 		}
 		t.selected = e
 	} else {
-		if t.box != nil {
-			if err := t.box.Close(); err != nil {
-				t.p.Log(engine.LevelWarn, "tunnel: close sing-box before restart: "+redact.Line(err.Error()))
-			}
-			t.box = nil
-		}
-		if err := t.startBox(context.Background(), e); err != nil {
+		if err := t.restartBox(context.Background(), e); err != nil {
 			// Старый выбор не возвращается молча: туннель без sing-box — ошибка, служба переходит в отказ.
 			return err
 		}
 	}
-	t.p.Log(engine.LevelInfo, fmt.Sprintf("tunnel endpoint switched: %s -> %s profile=%s engine=%s adapter=%s ipv6=%t direct_aaaa=%s",
-		from.Key, e.Key, e.Profile, e.Engine, e.adapter, t.spec.IPv6, singbox.DirectAAAA(t.spec)))
+	t.p.Log(engine.LevelInfo, fmt.Sprintf("tunnel endpoint switched: %s -> %s profile=%s engine=%s adapter=%s ipv6=%t direct_aaaa=%s ipv6_gate=%s",
+		from.Key, e.Key, e.Profile, e.Engine, e.adapter, t.spec.IPv6, singbox.DirectAAAA(t.spec), singbox.IPv6Gate(t.spec)))
 	return nil
 }
 
@@ -562,7 +560,9 @@ func (t *Tunnel) Status() Status {
 	return s
 }
 
-// SetNetwork — сеть телефона сменилась (Ф1-1).
+// SetNetwork — сеть телефона сменилась (Ф1-1). Затем — проверка IPv6 новой сети мимо туннеля (CheckDirectIPv6): если
+// от неё меняется шлюз IPv6, sing-box перезапускается на той же копии TUN (как Select при смене IPv6 входа), строка в
+// журнале. Перезапуск не удался — ошибка: служба Android тогда поднимает ядро заново на новой сети (replaceTunnel).
 func (t *Tunnel) SetNetwork(n NetworkOptions) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -576,7 +576,12 @@ func (t *Tunnel) SetNetwork(n NetworkOptions) error {
 		return err
 	}
 	t.network = n.iface()
-	return nil
+	if !t.checkDirectIPv6(context.Background(), "network changed") {
+		return nil
+	}
+	t.p.Log(engine.LevelInfo, fmt.Sprintf("network changed: the ipv6 gate is now %s: sing-box restarts on the same tun "+
+		"with the new rules", singbox.IPv6Gate(t.spec)))
+	return t.restartBox(context.Background(), t.selected)
 }
 
 // Close — остановить sing-box и движки. TUN (дескриптор службы) закрывает служба.

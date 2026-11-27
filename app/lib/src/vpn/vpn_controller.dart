@@ -101,6 +101,63 @@ abstract interface class VpnStatusEvents {
 
   /// Кем этот пользователь приходится владельцу устройства у службы (Windows: поле `owner` состояния).
   ValueListenable<VpnOwner> get owner;
+
+  /// Итог проверки сети мимо туннеля службой (Windows: поле `direct_net` состояния); null — итога нет.
+  ValueListenable<DirectNetCheck?> get directNet;
+}
+
+/// Итог проверки сети мимо туннеля (служба Windows: поле `direct_net` состояния, core/winsvc/netcheck.go; docs/08,
+/// «Проверка сети без VPN»). Служба проверяет сеть сама, пока VPN не подключён и её kill switch не стоит: при запуске,
+/// при смене сети, после отключения и раз в минуту, пока итог не [DirectNetResult.ok].
+enum DirectNetResult {
+  /// DNS и TCP 443 до хоста ленты (без устройства — до хоста замера) работают.
+  ok('ok'),
+
+  /// Маршрута по умолчанию нет: сети нет вовсе.
+  noNetwork('no_network'),
+
+  /// Маршрут есть, а ни одно имя не разрешилось через DNS системы.
+  dnsFailed('dns_failed'),
+
+  /// Маршрут и DNS в порядке, а TCP 443 не открылся ни к одному хосту: соединения блокирует программа на компьютере
+  /// (kill switch другого VPN, межсетевой экран) или сеть перед ним. Пользователю — `direct_tcp_blocked`.
+  tcpBlocked('tcp_blocked'),
+
+  /// Хост замера отвечает, а хост ленты — нет: сервис недоступен из этой сети.
+  feedUnreachable('feed_unreachable');
+
+  const DirectNetResult(this.wire);
+
+  /// Значение поля `result` у службы.
+  final String wire;
+}
+
+/// Последняя проверка сети мимо туннеля: итог, время конца (мс эпохи) и имена provider WFP других программ с
+/// фильтрами блокировки (например, «NordVPN»; пусто — нет или список не читался — причина в журнале службы).
+class DirectNetCheck {
+  const DirectNetCheck({
+    required this.result,
+    required this.atMillis,
+    required this.blockers,
+  });
+
+  final DirectNetResult result;
+  final int atMillis;
+  final List<String> blockers;
+
+  @override
+  bool operator ==(Object other) =>
+      other is DirectNetCheck &&
+      other.result == result &&
+      other.atMillis == atMillis &&
+      listEquals(other.blockers, blockers);
+
+  @override
+  int get hashCode => Object.hash(result, atMillis, Object.hashAll(blockers));
+
+  @override
+  String toString() =>
+      '${result.wire}${blockers.isEmpty ? '' : ' (other programs: ${blockers.join(', ')})'}';
 }
 
 /// Кто управляет VPN этого компьютера (Windows: владелец устройства у службы — пользователь Windows, который передал ей
@@ -296,6 +353,14 @@ class VpnController extends ValueNotifier<VpnStatus>
     _ => _noOwner,
   };
   static final _noOwner = ValueNotifier(VpnOwner.notApplicable);
+
+  /// Итог проверки сети мимо туннеля службой ([DirectNetCheck]): на Windows — от моста службы; служба Android такой
+  /// проверки не делает — всегда null (у платформы её нет, это не подстановка).
+  ValueListenable<DirectNetCheck?> get directNet => switch (_bridge) {
+    final VpnStatusEvents e => e.directNet,
+    _ => _noDirectNet,
+  };
+  static final _noDirectNet = ValueNotifier<DirectNetCheck?>(null);
 
   StreamSubscription<VpnStatus>? _events;
   StreamSubscription<FeedState>? _feedEvents;

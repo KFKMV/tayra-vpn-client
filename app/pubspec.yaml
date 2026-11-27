@@ -3,7 +3,7 @@
 name: tayra_vpn
 description: Tayra VPN for Android.
 publish_to: none
-version: 0.9.3+25
+version: 0.9.4+26
 
 environment:
   sdk: ^3.13.0
@@ -20,11 +20,14 @@ dependencies:
   cryptography: ^2.9.0
   # Канал службы Windows через dart:ffi (calloc, строки UTF-16; lib/src/platform/windows). BSD-3-Clause.
   ffi: ^2.2.0
+  # Окно «Сохранить как» на Windows для файла журнала (только реализация Windows). BSD-3-Clause.
+  file_selector_platform_interface: ^2.7.0
+  file_selector_windows: ^0.9.3+6
   flutter_secure_storage: ^11.2.0
   http: ^1.6.0
   intl: any
   shared_preferences: ^2.5.6
-  # Папка «Загрузки» на Windows: журнал для поддержки сохраняется туда файлом. BSD-3-Clause.
+  # Папка «Загрузки» на Windows: с неё открывается окно сохранения журнала. BSD-3-Clause.
   path_provider: ^2.1.6
   # «Поделиться» журналом (файл для поддержки). BSD-3-Clause.
   share_plus: ^13.3.1

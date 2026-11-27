@@ -59,6 +59,7 @@ type running struct {
 	machine *service.Machine
 	updates *Updater
 	run     *runner
+	direct  *DirectChecker
 	stopNet func()
 }
 
@@ -127,7 +128,10 @@ func start(cfg Config, sddl string, echo io.Writer) (*running, error) {
 	atBoot, level, line := BootConnectAtStart(LoadBootConnect(store), first, bootErr, cfg.Console)
 	l.Log(level, line)
 	fetch := service.Fetcher{Client: &http.Client{Timeout: service.FeedTimeout}, UserAgent: "TayraWindows/" + Build}
+	// Проверка сети мимо туннеля (netcheck.go) — после монитора сети (ниже); до неё (HoldAtBoot) слушатель её не зовёт.
+	var direct *DirectChecker
 	m := service.New(vcfg, l, store, fetch, r, func(st service.Status) {
+		direct.Observe(st)
 		if err := srv.PublishStatus(st); err != nil {
 			l.Log(engine.LevelError, "events: "+err.Error())
 		}
@@ -149,6 +153,20 @@ func start(cfg Config, sddl string, echo io.Writer) (*running, error) {
 	} else {
 		r.prot = winnet.NewProtector(r.mon, l)
 	}
+	// Проверка сети мимо туннеля, пока VPN не подключён: без монитора сети маршрута не узнать — проверки нет (строкой).
+	if r.mon != nil {
+		direct = NewDirectChecker(DirectCheckerOptions{Log: l, Probes: systemProbes{mon: r.mon},
+			Targets: func() []DirectTarget { return DirectTargets(m.FeedHost, vcfg.ProbeURL, l) }, Status: m.Status,
+			Announce: func() {
+				if err := srv.PublishStatus(m.Status()); err != nil {
+					l.Log(engine.LevelError, "events: "+err.Error())
+				}
+			}})
+		srv.SetDirectNet(direct.Result)
+		l.Log(engine.LevelInfo, DirectCheckLogLine())
+	} else {
+		l.Log(engine.LevelWarn, "direct network check: off (the network monitor is not started)")
+	}
 	srv.SetVPN(m.Status)
 	owner.WatchKillSwitch(func() string { return m.Status().KillSwitch })
 	registerMethods(srv, methodDeps{machine: m, keys: keys, owner: owner, ids: NewDeviceIDs(store, l, machineModel), logs: l,
@@ -156,13 +174,14 @@ func start(cfg Config, sddl string, echo io.Writer) (*running, error) {
 	go m.Run()
 	stopNet := func() {}
 	if r.mon != nil {
-		stopNet = watchNetwork(r.mon, m)
+		stopNet = watchNetwork(r.mon, m, direct)
 	}
 	policy := ClientPolicy{Image: cfg.ClientImage, Tool: exe, Publisher: signing.ClientCheck()}
 	p, err := ListenPipes(srv, DefaultPipes, l, policy.Accept)
 	if err != nil {
 		l.Log(engine.LevelError, "ipc: "+err.Error())
 		stopNet()
+		direct.Close()
 		updates.Close()
 		m.Close()
 		r.shutdown()
@@ -171,9 +190,12 @@ func start(cfg Config, sddl string, echo io.Writer) (*running, error) {
 	if err := m.Restore(atBoot); err != nil {
 		l.Log(engine.LevelError, "vpn restore: "+err.Error())
 	}
+	// Первая проверка — через паузу DirectCheckDelay: подключение по Restore к тому времени уже идёт (тогда проверки нет),
+	// сети ещё нет — итог no_network, а появится сеть — проверку снова запустит её смена (watchNetwork).
+	direct.Trigger("service start")
 	l.Log(engine.LevelInfo, "service started")
 	events.Info(EventServiceStarted, fmt.Sprintf("Tayra VPN service %s started (%s)", Build, SigningMode))
-	return &running{log: l, events: events, pipes: p, machine: m, updates: updates, run: r, stopNet: stopNet}, nil
+	return &running{log: l, events: events, pipes: p, machine: m, updates: updates, run: r, direct: direct, stopNet: stopNet}, nil
 }
 
 // newUpdater — обновление по подписанному списку версий (update.go) с параметрами сборки (ReleaseListPubKeys,
@@ -206,9 +228,9 @@ func newUpdater(cfg Config, store service.Store, l engine.Logger, signing Signin
 	return u
 }
 
-// watchNetwork — смена сети мимо туннеля → переподключение по автомату (события идут пачкой: пауза 1 с после
-// последнего, затем одна проверка).
-func watchNetwork(mon *winnet.Monitor, m *service.Machine) func() {
+// watchNetwork — смена сети мимо туннеля → переподключение по автомату и проверка сети мимо туннеля, если VPN не
+// подключён (direct; события идут пачкой: пауза 1 с после последнего, затем одна проверка).
+func watchNetwork(mon *winnet.Monitor, m *service.Machine, direct *DirectChecker) func() {
 	var mu sync.Mutex
 	var t *time.Timer
 	cancel := mon.OnChange(func(winnet.Interface, bool) {
@@ -221,6 +243,7 @@ func watchNetwork(mon *winnet.Monitor, m *service.Machine) func() {
 			if err := m.NetworkChanged("network changed"); err != nil {
 				mon.Log(engine.LevelError, "network change is not handled: "+err.Error())
 			}
+			direct.Trigger("network changed")
 		})
 	})
 	return func() {
@@ -236,6 +259,7 @@ func watchNetwork(mon *winnet.Monitor, m *service.Machine) func() {
 func (r *running) stop(reason string) error {
 	r.log.Log(engine.LevelInfo, "service stopping: "+reason)
 	r.stopNet()
+	r.direct.Close()
 	err := r.pipes.Close()
 	if err != nil {
 		r.log.Log(engine.LevelWarn, "ipc close: "+err.Error())

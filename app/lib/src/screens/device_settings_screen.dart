@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:tayra_api/tayra_api.dart';
 
@@ -120,7 +121,8 @@ const hiddenWithinKeys = (on: 'direct_apps_on', list: 'direct_apps');
 /// само (`switched_off`) и что ушло из другого списка (`removed`) — сообщением; несовместимое сочетание панель не
 /// сохраняет (400 — текст по коду). Значения по умолчанию записаны панелью при создании устройства: здесь ничего не
 /// подставляется. После сохранения служба VPN перечитывает ленту и применяет настройки сама; итог — сообщением
-/// («Настройки применены»).
+/// («Настройки применены»). Пока служба применяет их к подключённому VPN или меняет туннель (`reconnecting`), переключатели
+/// недоступны и под заголовком идёт полоса хода ([settingsApplyWait]); время запроса, ленты и применения — в журнале.
 class DeviceSettingsScreen extends StatefulWidget {
   const DeviceSettingsScreen({super.key, required this.services});
 
@@ -130,14 +132,39 @@ class DeviceSettingsScreen extends StatefulWidget {
   State<DeviceSettingsScreen> createState() => _DeviceSettingsScreenState();
 }
 
+/// Сколько экран держит переключатели недоступными после сохранения, пока служба применяет настройки к подключённому VPN
+/// (итог `settings_apply`): лента — до 20 с (FeedTimeout службы), туннель на новой ленте и замер — секунды, 60 с — с
+/// запасом. Итога нет за это время — переключатели снова доступны, строка журнала; итог, если придёт позже, всё равно
+/// показывается (docs/07, «Настройки устройства: применение»).
+const settingsApplyWait = Duration(seconds: 60);
+
 class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
   String? _error;
+
+  /// Идёт запрос PATCH.
   var _busy = false;
+
+  /// Служба применяет сохранённые настройки к подключённому VPN: переключатели недоступны до итога (или
+  /// [settingsApplyWait]).
+  var _applying = false;
+  Timer? _applyTimer;
   late final StreamSubscription<SettingsChange> _localSub;
 
   /// После сохранения — ждём итог применения службой новее этого времени (VpnStatus.settingsApply.atMillis); null —
   /// не ждём.
   int? _waitApplySince;
+
+  /// Время последнего сохранения: от него — время до итога в журнале ([_onVpn]).
+  final _sinceSave = Stopwatch();
+
+  /// Служба меняет туннель (`reconnecting`: применение настроек, переподключение). Запрос, начатый в это время, ждал бы
+  /// DNS Windows ~12 с: имя панели спрашивается, пока kill switch держит без туннеля, и служба DNS Windows отвечает
+  /// только после своих повторов (системный тест TAYRA_SYS_APPLY, `during-swap+…-name`; полевой отчёт 05.11.2026 —
+  /// переключатель недоступен ~10 с). Поэтому сохранять в это время нельзя.
+  var _tunnelChanging = false;
+
+  /// Переключатели и списки недоступны: идёт сохранение, служба применяет настройки или меняет туннель.
+  bool get _locked => _busy || _applying || _tunnelChanging;
 
   AppServices get s => widget.services;
   AccountController get a => s.account;
@@ -145,6 +172,7 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
   @override
   void initState() {
     super.initState();
+    _tunnelChanging = s.vpn.value.state == VpnStateKind.reconnecting;
     s.vpn.addListener(_onVpn);
     _localSub = s.settings.changes.where((c) => c.key == blockNoticeKey).listen(
       (_) {
@@ -156,6 +184,7 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
 
   @override
   void dispose() {
+    _applyTimer?.cancel();
     s.vpn.removeListener(_onVpn);
     unawaited(_localSub.cancel());
     super.dispose();
@@ -185,10 +214,15 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
   Future<bool> _save(Map<String, Object?> values) async {
     final l = AppLocalizations.of(context);
     setState(() => _busy = true);
+    final sw = Stopwatch()..start();
     final ch = await runAction(
       context,
       () => a.updateSettings(values),
       settingTitle: a.settingTitle,
+    );
+    s.log.info(
+      'device settings: PATCH ${ch == null ? 'failed' : 'answered'} in ${sw.elapsedMilliseconds} ms '
+      '(${values.keys.join(', ')})',
     );
     if (!mounted) return ch != null;
     setState(() => _busy = false);
@@ -209,36 +243,95 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
   /// TUN (TayraVpnService, «Настройки применены»). Итог показывает [_onVpn] по `settingsApply` службы; VPN не
   /// подключён — сообщение «применятся при следующем подключении». Отказ запроса ленты — строка в журнале: служба
   /// перечитает ленту сама при следующем опросе или подключении.
+  ///
+  /// Пока служба применяет настройки к подключённому VPN, переключатели недоступны ([_applying]): до итога `applied` или
+  /// `failed`, отключения VPN, ответа «лента та же» (применять нечего), отказа запроса ленты или [settingsApplyWait].
   Future<void> _applyToVpn() async {
     final st = s.vpn.value.state;
-    if (st == VpnStateKind.disconnected || st == VpnStateKind.failed) {
+    final on = st != VpnStateKind.disconnected && st != VpnStateKind.failed;
+    _sinceSave
+      ..reset()
+      ..start();
+    if (!on) {
       _waitApplySince = null;
       if (mounted) {
         s.showMessage(AppLocalizations.of(context).deviceSettingsSavedOffline);
       }
     } else {
       _waitApplySince = s.vpn.value.settingsApply?.atMillis ?? 0;
+      _setApplying(true);
+      _applyTimer?.cancel();
+      _applyTimer = Timer(settingsApplyWait, () {
+        if (!_applying) return;
+        s.log.warn(
+          'device settings: no apply result from the vpn service in ${settingsApplyWait.inSeconds} s after saving '
+          '(state ${s.vpn.value.state.name}): the switches are available again, a later result is still shown',
+        );
+        _setApplying(false);
+      });
     }
+    final before = s.vpn.feed.value;
+    final sw = Stopwatch()..start();
     try {
       await a.refreshFeed();
     } on ApiException catch (e) {
       s.log.warn(
-        'feed refresh after the device settings change failed: ${e.code}',
+        'feed refresh after the device settings change failed in ${sw.elapsedMilliseconds} ms: ${e.code}',
       );
+      // Служба перечитает ленту сама при следующем опросе или подключении: ждать итога сейчас нечего.
+      _setApplying(false);
+      return;
+    }
+    final after = s.vpn.feed.value;
+    final changed =
+        after.etag != before.etag || !listEquals(after.body, before.body);
+    s.log.info(
+      'device settings: the vpn service refreshed the feed in ${sw.elapsedMilliseconds} ms '
+      '(${changed ? 'new feed' : 'the same feed: nothing to apply'})',
+    );
+    if (!changed) _setApplying(false);
+  }
+
+  void _setApplying(bool on) {
+    if (!on) _applyTimer?.cancel();
+    if (_applying == on) return;
+    if (mounted) {
+      setState(() => _applying = on);
+    } else {
+      _applying = on;
     }
   }
 
   /// Итог применения настроек службой (VpnStatus.settingsApply), которого ждёт экран после сохранения.
   void _onVpn() {
     final since = _waitApplySince;
-    final ap = s.vpn.value.settingsApply;
+    final status = s.vpn.value;
+    final ap = status.settingsApply;
+    final changing = status.state == VpnStateKind.reconnecting;
+    if (changing != _tunnelChanging && mounted) {
+      setState(() => _tunnelChanging = changing);
+    }
+    // VPN отключили или он ушёл в отказ: применять не к чему (итог failed, если служба его пришлёт, — ниже).
+    if (_applying &&
+        (status.state == VpnStateKind.disconnected ||
+            status.state == VpnStateKind.failed)) {
+      s.log.info(
+        'device settings: the vpn is ${status.state.name} while applying: the switches are available again',
+      );
+      _setApplying(false);
+    }
     if (since == null || ap == null || ap.atMillis <= since || !mounted) {
       return;
     }
     final l = AppLocalizations.of(context);
+    s.log.info(
+      'device settings: the vpn service reported ${ap.result}${ap.code == null ? '' : ' (${ap.code})'} '
+      '${_sinceSave.elapsedMilliseconds} ms after saving',
+    );
     switch (ap.result) {
       case 'applied':
         _waitApplySince = null;
+        _setApplying(false);
         s.showMessage(l.deviceSettingsApplied);
       case 'pending':
         // Ждём ещё: служба применит ленту, когда закончит проверку, и сообщит итог.
@@ -246,9 +339,11 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
         s.showMessage(l.deviceSettingsAppliedLater);
       case 'failed':
         _waitApplySince = null;
+        _setApplying(false);
         s.showMessage(l.deviceSettingsApplyFailed(ap.code ?? 'internal'));
       default:
         _waitApplySince = null;
+        _setApplying(false);
         s.log.warn(
           'settings apply result ${ap.result} from the vpn service is unknown: not shown',
         );
@@ -418,7 +513,7 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
     Map<String, Object?> values,
   ) => ListTile(
     key: Key('setting-${spec.key}'),
-    enabled: !_busy,
+    enabled: !_locked,
     contentPadding: const EdgeInsets.only(left: 32, right: 16),
     title: Text(spec.title),
     subtitle: Text(l.deviceSettingsItems(items.length)),
@@ -450,7 +545,7 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
             title: Text(spec.title),
             subtitle: Text(spec.description, style: small),
             value: v,
-            onChanged: _busy ? null : (x) => _toggleMode(spec, x ?? false),
+            onChanged: _locked ? null : (x) => _toggleMode(spec, x ?? false),
           ),
           // «Сайты мимо VPN» вместе с «Только выбранные сайты через VPN»: всё, чего нет в «Через VPN», и так идёт
           // напрямую — действуют только более точные записи (вопрос владельца, 0.1.7).
@@ -475,7 +570,7 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
             title: Text(spec.title),
             subtitle: Text(spec.description, style: small),
             value: v,
-            onChanged: _busy ? null : (x) => _save({spec.key: x}),
+            onChanged: _locked ? null : (x) => _save({spec.key: x}),
           ),
         ];
       case SettingSpec.kindEnum when v is String:
@@ -491,10 +586,10 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
                 InkWell(
                   key: Key('setting-${spec.key}'),
                   borderRadius: BorderRadius.circular(4),
-                  onTap: _busy ? null : () => _chooseEnum(spec, v),
+                  onTap: _locked ? null : () => _chooseEnum(spec, v),
                   child: InputDecorator(
                     decoration: InputDecoration(
-                      enabled: !_busy,
+                      enabled: !_locked,
                       isDense: true,
                       border: const OutlineInputBorder(),
                       suffixIcon: const Icon(Icons.arrow_drop_down),
@@ -519,7 +614,7 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
         return [
           ListTile(
             key: Key('setting-${spec.key}'),
-            enabled: !_busy,
+            enabled: !_locked,
             title: Text(spec.title),
             subtitle: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -618,7 +713,39 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
   Widget build(BuildContext context) {
     final l = AppLocalizations.of(context);
     return Scaffold(
-      appBar: AppBar(title: Text(l.settingsDeviceSettings)),
+      appBar: AppBar(
+        title: Text(l.settingsDeviceSettings),
+        // Сохранение или применение службой: полоса хода, переключатели недоступны.
+        // Применение службой — ещё и строка «Применяем настройки…»: видно, почему переключатели недоступны.
+        bottom: _locked
+            ? PreferredSize(
+                preferredSize: Size.fromHeight(
+                  _applying || _tunnelChanging ? 28 : 4,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    LinearProgressIndicator(
+                      key: Key(
+                        _applying || _tunnelChanging
+                            ? 'device-settings-applying'
+                            : 'device-settings-saving',
+                      ),
+                    ),
+                    if (_applying || _tunnelChanging)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        child: Text(
+                          l.deviceSettingsApplying,
+                          key: const Key('device-settings-applying-text'),
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ),
+                  ],
+                ),
+              )
+            : null,
+      ),
       body: ListenableBuilder(
         listenable: a,
         builder: (context, _) {

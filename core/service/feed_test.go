@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -85,6 +86,25 @@ func TestWGKeys(t *testing.T) {
 	for _, l := range log.lines {
 		if strings.Contains(l, p1) {
 			t.Fatalf("key in the log: %s", l)
+		}
+	}
+}
+
+// TestFeedHost — хост и порт адреса ленты для проверки сети мимо туннеля (без пути и токена); адреса нет —
+// feed_source_missing.
+func TestFeedHost(t *testing.T) {
+	h := newHarness(t, false)
+	if _, _, err := h.m.FeedHost(); Code(err) != CodeFeedSourceMissing {
+		t.Fatalf("without a source: %v", err)
+	}
+	for url, want := range map[string]string{"https://panel.example/sub/token/native": "panel.example:443",
+		"https://panel.example:8443/sub/token/native": "panel.example:8443", "https://[2001:db8::1]/sub/t": "2001:db8::1:443"} {
+		if err := h.m.SetSource(Source{FeedURL: url}); err != nil {
+			t.Fatal(err)
+		}
+		host, port, err := h.m.FeedHost()
+		if got := host + ":" + strconv.Itoa(port); err != nil || got != want {
+			t.Errorf("%s: %s, %v; want %s", url, got, err, want)
 		}
 	}
 }

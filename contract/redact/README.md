@@ -3,7 +3,7 @@
 | Файл | Что в нём | Источник |
 |---|---|---|
 | [`redact_cases.json`](redact_cases.json) | Общий набор панели и клиента: `name`, `input`, `expected` (метки панели), `counts` (необязательно: замены по видам) | **Панель**: копия VPN-system `internal/clientreports/testdata/redact_cases.json` без правок. Файлы должны совпадать байт в байт: меняется набор — сначала на панели, затем копия сюда |
-| [`redact_cases_client.json`](redact_cases_client.json) | Примеры клиента: стек службы Windows и сбоя службы Android, пути и имена файлов Windows, следствия политики для журнала ядра; плюс поле `expected_core` | Этот репозиторий |
+| [`redact_cases_client.json`](redact_cases_client.json) | Примеры клиента: стек службы Windows и сбоя службы Android, пути и имена файлов Windows, личные папки, следствия политики для журнала ядра; плюс поле `expected_core` | Этот репозиторий |
 
 Их читают тесты всех трёх реализаций клиента:
 
@@ -14,8 +14,8 @@
 | `Redact.kt` (`Redact.line`) | служба Android: тексты исключений, стек необработанного исключения | то же, что ядро | `app/android/app/src/test/kotlin/com/tayravpn/app/vpn/RedactTest.kt` |
 
 Метки разные: у выгрузки — виды панели (`[ipv4]`, `[ipv6]`, `[key]`, `[email]`, …; `redacted` в ответе
-`POST /v1/devices/{id}/diagnostics`), у ядра и службы Android — `[ip]`, `[secret]`, `[url]`, `[email]`, `[uuid]`,
-`[host]` (docs/02-engines.md). Ожидаемое панели тесты ядра и Kotlin переводят в метки ядра (`coreMarks`: `[ipv4]`,
+`POST /v1/devices/{id}/diagnostics`; имя личной папки — `[user]`, вид `user`), у ядра и службы Android — `[ip]`,
+`[secret]`, `[url]`, `[email]`, `[uuid]`, `[host]`, `[user]` (docs/02-engines.md). Ожидаемое панели тесты ядра и Kotlin переводят в метки ядра (`coreMarks`: `[ipv4]`,
 `[ipv6]` и `[[ipv6]]` — ядро заменяет адрес вместе со скобками — в `[ip]`, `[key]` — в `[secret]`); в остальном итог
 должен совпадать. Незнакомое поле тест Go не принимает (опечатка не превращается в пропущенную проверку).
 
@@ -37,13 +37,40 @@ punycode (`xn--…`) — заменяется **в любом регистре �
 - имя исключения или ошибки: пакет строчными и тип с окончанием `Exception` или `Error`
   (`java.net.UnknownHostException`, `*net.OpError`) — зон DNS с такими окончаниями нет;
 - поле настроек после индекса: `outbounds[0].tls.server_name`;
-- имя файла с расширением из списка (`apk conf dart dat db go gz java js json kt kts log toml txt xml yaml yml`) или
-  библиотека `lib<имя>.so`; `.so` и `.zip` — настоящие зоны DNS, поэтому `edge.example.so` — хост.
+- имя файла с расширением из списка, в любом регистре (`apk conf dart dat db dll exe go gz java js json kt kts log msi
+  toml txt xml yaml yml`), или библиотека `lib<имя>.so`. `exe`, `dll` и `msi` — с 03.11.2026 (решение владельца):
+  `Tayra.exe`, `WINTUN.DLL`, `setup.MSI` остаются. Другие расширения сами не добавляются: `.so`, `.zip` и `.app` —
+  настоящие зоны DNS, поэтому `edge.example.so`, `x.zip`, `edge.example.app` и `tayra.app` — хосты.
 
 Имя класса или типа в другом месте строки (`service com.tayra.vpn.TunnelService started`, `*proxyman.InboundConfig is
 not registered`, `failed in conf.Build()`) заменяется намеренно: лишняя пометка безопаснее пропущенного адреса. Так же —
-имена файлов с расширениями не из списка (`tayra-service.exe`, `wintun.dll`) и место в исходнике стека Go без `/` в
-начале (`github.com/…/session.go:381` сборки с `-trimpath`: `[host]/…/session.go:381`).
+имена файлов с расширениями не из списка (`tayra-update.bin`) и место в исходнике стека Go без `/` в начале
+(`github.com/…/session.go:381` сборки с `-trimpath`: `[host]/…/session.go:381`).
+
+Расширение не спасает ссылку, адрес и ключ — они заменяются раньше имён хостов: `https://dl.example.com/tayra-setup.exe`
+и `http://1.2.3.4/x.msi` — `[url]`, ключ перед `.exe` — `[key].exe` (у ядра `[secret].exe`), `203.0.113.7.dll` —
+`[ipv4].dll`. Известное ограничение (как у панели): имя файла, которое само начинается с имени хоста
+(`edge.example.com.exe`), остаётся целиком — по виду строки его не отличить от `Microsoft.WindowsAppRuntime.Bootstrap.dll`.
+
+## Личные папки в путях
+
+Путь к файлу остаётся, но имя папки пользователя в нём — персональные данные (часто имя и фамилия). С 03.11.2026
+(решение владельца) папка сразу после `Users` или `home` в корне пути заменяется на `[user]` — у панели
+(`redactUserDirs`) и во всех трёх реализациях клиента одинаково:
+`C:\Users\Eldar\AppData\Local\Tayra\Tayra.exe` → `C:\Users\[user]\AppData\Local\Tayra\Tayra.exe`.
+
+- Корень — диск Windows в любом регистре (`C:\`, `c:/`, `\\?\C:\`), общий ресурс (`\\pc\c$\Users\…`), Linux
+  `/home/<имя>/`, macOS `/Users/<имя>/`; разделители `\` и `/`, сдвоенные `\\` (JSON), пути в кавычках.
+- Имя — знаки, кроме разделителей, пробельных, скобок и запрещённых в именах Windows (`" < > | : * ? [ ] ; , = +`).
+  Имя с пробелами (`Eldar Ivanov`) заменяется целиком, если после него идёт разделитель или, у пути в двойных кавычках,
+  закрывающая кавычка; без них — до первого пробела (известное ограничение: у `C:\Users\Eldar Ivanov` без кавычек в
+  конце пути `Ivanov` остаётся).
+- Остаются ничьи системные папки: `Public`, `Default`, `Default User`, `All Users` (Windows), `Shared` (macOS).
+  `C:\ProgramData\Tayra\…`, `C:\Program Files\Tayra\…` и `/data/user/0/…` — не личные папки.
+- Пути WSL и MSYS (`/mnt/c/Users/…`, `/c/Users/…`) не разбираются.
+- Уже вычищенное (`[user]`) повторно не заменяется: панель, проверяя выгрузку, ничего лишнего не находит. Метка `[user]`
+  считается частью пути, поэтому имена в остальной части пути (`/home/[user]/.config/tayra.app/…`) не становятся
+  хостами.
 
 ## Как менять
 

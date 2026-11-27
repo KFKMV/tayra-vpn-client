@@ -20,6 +20,11 @@ import (
 // OpenInterface — TUN по дескриптору службы (VpnService.Builder.establish). Дескриптор дублируется: sing-box
 // закрывает свою копию при остановке, а служба держит свою, пока туннель нужен, — смена конфига не закрывает TUN.
 func (p *platform) OpenInterface(options *tun.Options, _ option.TunPlatformOptions) (tun.Tun, error) {
+	if testTun != nil {
+		// Только тест стека (ipv6gate_stack_test.go): TUN в памяти, пакеты пишет и читает сам тест.
+		options.Name = "tayra-test"
+		return testTun, nil
+	}
 	name, err := tunName(p.tunFD)
 	if err != nil {
 		return nil, err
@@ -49,6 +54,10 @@ func (p *platform) OpenInterface(options *tun.Options, _ option.TunPlatformOptio
 	}
 	return t, nil
 }
+
+// testTun — TUN в памяти для теста стека (задаёт только ipv6gate_stack_test.go; в приложении всегда nil — TUN всегда
+// по дескриптору службы).
+var testTun tun.Tun
 
 // tunName — имя интерфейса TUN по дескриптору (ioctl TUNGETIFF).
 func tunName(fd int) (string, error) {

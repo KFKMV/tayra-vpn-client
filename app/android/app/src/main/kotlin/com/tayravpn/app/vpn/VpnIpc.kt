@@ -261,9 +261,11 @@ object VpnIpc {
 
     /**
      * Имена состояний в сообщении — явные строки VpnState.name() (не имена классов: R8 их переименовывает); [view] —
-     * JSON подбора (KEY_VIEW).
+     * JSON подбора (KEY_VIEW). Уходит видимое состояние ([shown]): регулярная проверка работающего туннеля — «Connected»
+     * (docs/07-configuration.md, «Фоновая проверка не видна»); схема сообщения та же.
      */
-    fun stateMessage(state: VpnState, view: String? = null): Message = Message.obtain(null, MSG_STATE).apply {
+    fun stateMessage(actual: VpnState, view: String? = null): Message = Message.obtain(null, MSG_STATE).apply {
+        val state = actual.shown()
         data = Bundle().apply {
             view?.let { putString(KEY_VIEW, it) }
             putString(KEY_STATE, state.name())
@@ -287,7 +289,8 @@ object VpnIpc {
             "Connecting" -> VpnState.Connecting
             "Probing" -> VpnState.Probing
             "Connected" -> since?.let { VpnState.Connected(it) }
-            "Checking" -> since?.let { VpnState.Checking(it) }
+            // Служба шлёт только видимую проверку (stateMessage → shown): «Checking» — проверка после неудачи.
+            "Checking" -> since?.let { VpnState.Checking(it, quiet = false) }
             "Selecting" -> VpnState.Selecting
             "Reconnecting" -> VpnState.Reconnecting
             "Disconnecting" -> VpnState.Disconnecting

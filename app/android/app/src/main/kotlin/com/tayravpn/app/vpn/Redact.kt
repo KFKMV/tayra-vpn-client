@@ -3,7 +3,7 @@ package com.tayravpn.app.vpn
 /**
  * Очистка текста для журнала службы (правила проекта, «Безопасность и приватность»): те же правила и метки, что у
  * redact.Line ядра (core/redact/redact.go) — адреса IPv4 и IPv6, URL, имена хостов, UUID, ключи и пароли заменяются
- * метками «[ip]», «[url]», «[host]», «[email]», «[uuid]», «[secret]». Через неё проходят сообщения исключений, которые служба
+ * метками «[ip]», «[url]», «[host]», «[email]», «[uuid]», «[secret]», «[user]» (имя личной папки в пути). Через неё проходят сообщения исключений, которые служба
  * пишет в журнал: в тексте IOException бывает адрес («failed to connect to sub.example.org/192.0.2.1»), а причина
  * (EPERM, ENONET, ECONNREFUSED) нужна поддержке. Перед выгрузкой интерфейс чистит журнал ещё раз (redact.dart).
  *
@@ -43,11 +43,12 @@ object Redact {
     // Путь из коротких частей строчными («/data/user/0/com») — не секрет (как pathLike ядра).
     private val pathLike = Regex("^/?[a-z0-9_-]{1,24}(?:/[a-z0-9_-]{1,24})+/?$")
 
-    /** Строка без адресов, имён хостов, UUID и секретов (порядок правил — как у redact.Line). */
+    /** Строка без адресов, имён хостов, UUID, секретов и имён личных папок (порядок правил — как у redact.Line). */
     fun line(input: String): String {
         var s = uuid.replace(input, "[uuid]")
         s = url.replace(s, "[url]")
         s = email.replace(s, "[email]")
+        s = userDirs(s)
         s = secret.replace(s) { m ->
             val v = m.value
             if (randomLooking(v) && !errorClassName.matches(v) && !pathLike.matches(v)) "[secret]" else v
@@ -84,6 +85,60 @@ object Redact {
         }
         if (last == 0) return s
         return b.append(s, last, s.length).toString()
+    }
+
+    /**
+     * Личные папки в путях (как userDirs ядра и redactUserDirs панели; примеры — contract/redact/): имя папки сразу
+     * после «Users» или «home» в корне пути — меткой «[user]» (C:\Users\Eldar\AppData → C:\Users\[user]\AppData).
+     * Корень — «/» или «\» после начала текста, пробела, кавычки, «(», «=», «[», «,», «:» или «$»; «Users» и «home» — в
+     * любом регистре. Имя с пробелами — целиком, только если после него идёт разделитель пути или, у пути в двойных
+     * кавычках, закрывающая кавычка; иначе — до первого пробела. Остаются системные папки Public, Default, Default
+     * User, All Users и Shared.
+     */
+    private val userDir = Regex(
+        "(?i)(?:^|[\\t\\n\\x0B\\f\\r \"'(=\\[,:$])[\\\\/]+(?:users|home)[\\\\/]+($USER_NAME_CHAR+)",
+    )
+
+    /** Знак имени личной папки (userDir и notUserName — один набор). */
+    private const val USER_NAME_CHAR = "[^\\\\/\\t\\n\\x0B\\f\\r \"<>|:*?\\[\\]();,=+]"
+    private const val NOT_USER_NAME = "\\/\t\n\u000B\u000C\r \"<>|:*?[]();,=+"
+    private val systemProfiles = setOf("public", "default", "default user", "all users", "shared")
+
+    private fun userNameEnd(s: String, j: Int, quoted: Boolean): Int {
+        var k = j
+        while (k < s.length && s[k] == ' ') {
+            var w = k + 1
+            while (w < s.length && s[w] !in NOT_USER_NAME) w++
+            if (w == k + 1) break
+            if (w < s.length && (s[w] == '\\' || s[w] == '/' || quoted && s[w] == '"')) return w
+            k = w
+        }
+        return j
+    }
+
+    /** Путь, корень которого в s[i], начат двойной кавычкой: она есть в том же слове до корня. */
+    private fun quotedPath(s: String, i: Int): Boolean {
+        var k = i
+        while (k >= 0 && s[k] !in " \t\n\u000B\u000C\r") {
+            if (s[k] == '"') return true
+            k--
+        }
+        return false
+    }
+
+    private fun userDirs(s: String): String {
+        val b = StringBuilder()
+        var prev = 0
+        for (m in userDir.findAll(s)) {
+            val i = m.groups[1]!!.range.first
+            if (i < prev) continue
+            val j = userNameEnd(s, m.range.last + 1, quotedPath(s, m.range.first))
+            if (s.substring(i, j).lowercase() in systemProfiles) continue
+            b.append(s, prev, i).append("[user]")
+            prev = j
+        }
+        if (prev == 0) return s
+        return b.append(s, prev, s.length).toString()
     }
 
     private fun wordChar(c: Char) = c == '_' || c in '0'..'9' || c in 'a'..'z' || c in 'A'..'Z'
@@ -171,8 +226,12 @@ object Redact {
         Regex("(?m)^[ \\t]*($GO_FUNC\\((?:(?:0x|\\{|\\.\\.\\.)[^()\\n]*)?\\))[ \\t]*$"),
         // Трассировка Go: где запущена горутина.
         Regex("(?m)^[ \\t]*created by ($GO_FUNC(?:[ \\t]+in goroutine [0-9]+)?)[ \\t]*$"),
-        // Путь к файлу: «/», «~/», «./», «../» или «C:\» в начале (не «//» — это адрес без схемы).
-        Regex("(?:^|[\\s\"'(=\\[,])((?:~|\\.{1,2})?/[\\w.@+~\\\\:-][\\w.@+~/\\\\:-]*|[A-Za-z]:\\\\[\\w.@+~/\\\\:-]*)"),
+        // Путь к файлу: «/», «~/», «./», «../» или «C:\» в начале (не «//» — это адрес без схемы); метка [user] —
+        // часть пути.
+        Regex(
+            "(?:^|[\\s\"'(=\\[,])((?:~|\\.{1,2})?/(?:[\\w.@+~\\\\:-]|\\[user\\])(?:[\\w.@+~/\\\\:-]|\\[user\\])*|" +
+                "[A-Za-z]:\\\\(?:[\\w.@+~/\\\\:-]|\\[user\\])*)",
+        ),
     )
 
     /** Имя исключения или ошибки: пакет строчными, тип с окончанием Exception или Error — зон DNS с ними нет. */
@@ -181,10 +240,13 @@ object Redact {
     /** Разделяемая библиотека (libbox.so): .so — и зона Сомали, поэтому только с lib в начале. */
     private val sharedLib = Regex("(?i)^lib[\\w+-]*\\.so$")
 
-    /** Последняя часть имени файла (как FileExtensions панели); .so и .zip — настоящие зоны DNS, их здесь нет. */
+    /**
+     * Последняя часть имени файла (как FileExtensions панели; без учёта регистра); .so, .zip и .app — настоящие зоны DNS,
+     * их здесь нет. exe, dll и msi — файлы Windows (решение владельца 03.11.2026).
+     */
     private val fileExtensions = setOf(
-        "apk", "conf", "dart", "dat", "db", "go", "gz", "java", "js", "json", "kt", "kts", "log", "toml", "txt", "xml",
-        "yaml", "yml",
+        "apk", "conf", "dart", "dat", "db", "dll", "exe", "go", "gz", "java", "js", "json", "kt", "kts", "log", "msi",
+        "toml", "txt", "xml", "yaml", "yml",
     )
 
     /** Не хост: внутри места кода, поле настроек после индекса, библиотека, имя исключения или файл. */

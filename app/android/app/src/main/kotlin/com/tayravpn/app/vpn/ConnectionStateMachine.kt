@@ -36,8 +36,12 @@ sealed interface VpnState {
     /** Подключено с момента [sinceMillis]. */
     data class Connected(val sinceMillis: Long) : VpnState
 
-    /** Фоновая проверка текущего варианта; туннель работает. */
-    data class Checking(val sinceMillis: Long) : VpnState
+    /**
+     * Фоновая проверка текущего варианта; туннель работает. [quiet] — регулярная проверка работающего туннеля (прошлая
+     * прошла): её не видно ни интерфейсу, ни уведомлению, ни плитке — они получают «подключено» ([shown]); видна
+     * проверка после неудачи (повтор после мягкого отказа, docs/07-configuration.md, «Фоновая проверка не видна»).
+     */
+    data class Checking(val sinceMillis: Long, val quiet: Boolean) : VpnState
 
     /** Текущий вариант отказал — подбор другого. */
     data object Selecting : VpnState
@@ -73,7 +77,11 @@ sealed interface VpnEvent {
     /** Ни один вариант не прошёл замер: код и действие (подбор «Авто» — noWorkingFailure). */
     data class ProbeFailed(val code: String, val action: Action = Action.RETRY) : VpnEvent
 
-    data object CheckStarted : VpnEvent
+    /**
+     * Началась фоновая проверка текущего варианта. [quiet] — регулярная (неудач подряд нет): не видна пользователю;
+     * false — повтор после неудачи (SwitchGuard.failsInRow > 0): «Проверка…» видна.
+     */
+    data class CheckStarted(val quiet: Boolean) : VpnEvent
     data object CheckPassed : VpnEvent
 
     /** Проверка не прошла, но порог неудач подряд ещё не достигнут (AutoParams.failsBeforeSwitch): туннель тот же. */
@@ -113,7 +121,21 @@ sealed interface VpnEvent {
 /** Итог события: [to] — новое состояние (null — событие отвергнуто, причина в [rejected]). */
 data class Transition(val from: VpnState, val event: VpnEvent, val to: VpnState?, val rejected: String?) {
     val accepted: Boolean get() = to != null
+
+    /**
+     * Принятый переход, которого не видно снаружи ([shown] до и после одинаков): начало и конец регулярной проверки
+     * работающего туннеля. Служба не пишет такой переход отдельной строкой и не шлёт его интерфейсу (вместо этого —
+     * строка «routine check passed», сворачиваемая в ×N; docs/07-configuration.md, «Фоновая проверка не видна»).
+     */
+    val invisible: Boolean get() = to != null && from.shown() == to.shown()
 }
+
+/**
+ * Состояние, которое видит пользователь (интерфейс, постоянное уведомление, плитка): регулярная проверка работающего
+ * туннеля ([VpnState.Checking.quiet]) — «подключено» с тем же началом; остальные — как есть. Подстановка явная: она
+ * описана в docs/07-configuration.md («Фоновая проверка не видна»), а каждая проверка — строкой журнала службы.
+ */
+fun VpnState.shown(): VpnState = if (this is VpnState.Checking && quiet) VpnState.Connected(sinceMillis) else this
 
 /** Коды отказов самой службы (не ядра) — описаны в docs/05-errors.md. */
 object VpnErrorCodes {
@@ -152,7 +174,7 @@ fun next(state: VpnState, event: VpnEvent): VpnState? = when (event) {
     }
     is VpnEvent.ProbeSucceeded -> if (state == VpnState.Probing) VpnState.Connected(event.atMillis) else null
     is VpnEvent.ProbeFailed -> if (state == VpnState.Probing) VpnState.Failed(event.code, event.action) else null
-    VpnEvent.CheckStarted -> (state as? VpnState.Connected)?.let { VpnState.Checking(it.sinceMillis) }
+    is VpnEvent.CheckStarted -> (state as? VpnState.Connected)?.let { VpnState.Checking(it.sinceMillis, event.quiet) }
     VpnEvent.CheckPassed, VpnEvent.CheckSoftFailed -> (state as? VpnState.Checking)?.let { VpnState.Connected(it.sinceMillis) }
     // После переподключения текущий вариант не ответил на новой сети (протокол «Авто») — тоже подбор.
     VpnEvent.CheckFailed -> if (state is VpnState.Checking || state == VpnState.Reconnecting) VpnState.Selecting else null
@@ -224,7 +246,7 @@ fun VpnEvent.name(): String = when (this) {
     is VpnEvent.EngineFailed -> "EngineFailed"
     is VpnEvent.ProbeSucceeded -> "ProbeSucceeded"
     is VpnEvent.ProbeFailed -> "ProbeFailed"
-    VpnEvent.CheckStarted -> "CheckStarted"
+    is VpnEvent.CheckStarted -> "CheckStarted"
     VpnEvent.CheckPassed -> "CheckPassed"
     VpnEvent.CheckSoftFailed -> "CheckSoftFailed"
     VpnEvent.CheckFailed -> "CheckFailed"

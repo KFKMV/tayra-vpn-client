@@ -39,6 +39,7 @@ class PlatformFeatures {
     required this.desktopShell,
     required this.botDeviceModelName,
     required this.hiddenDeviceSettings,
+    required this.blockReports,
   });
 
   /// Для журнала: android, windows.
@@ -100,6 +101,11 @@ class PlatformFeatures {
   /// на панели не меняются.
   final Set<String> hiddenDeviceSettings;
 
+  /// Проверки блокировок службы и их итоги для отчётов на панель (`blockReports`, S10; reports/block_report_intake.dart).
+  /// У службы Windows проверок блокировок нет (в плане, docs/08): итоги у неё не запрашиваются, строка журнала — один
+  /// раз за запуск приложения.
+  final bool blockReports;
+
   static const android = PlatformFeatures(
     name: 'android',
     appLinks: true,
@@ -116,6 +122,7 @@ class PlatformFeatures {
     desktopShell: false,
     botDeviceModelName: false,
     hiddenDeviceSettings: {},
+    blockReports: true,
   );
 
   static const windows = PlatformFeatures(
@@ -139,6 +146,7 @@ class PlatformFeatures {
       'instant_updates',
       'push_updates',
     },
+    blockReports: false,
   );
 }
 
@@ -171,10 +179,10 @@ abstract interface class PlatformBridge {
   /// t.me, mailto: и страница загрузки — в своём приложении (Telegram, почта) или браузере.
   Future<void> openExternal(Uri url);
 
-  /// Журнал для поддержки текстовым файлом [name]: Android — окно «Поделиться»; Windows — файл в папке «Загрузки»
-  /// пользователя (окно «Поделиться» Windows с файлом из памяти не открывается: проверка владельца 03.11.2026). Ответ
-  /// — полный путь сохранённого файла или null, если файл передан окну «Поделиться». Отказ — [PlatformCommandError]
-  /// `share_unavailable` или `save_unavailable`.
+  /// Журнал для поддержки текстовым файлом [name]: Android — окно «Поделиться»; Windows — окно «Сохранить как» (место
+  /// выбирает пользователь, решение 05.11.2026). Ответ — полный путь сохранённого файла или null (файл передан окну
+  /// «Поделиться» или окно сохранения закрыто). Отказ — [PlatformCommandError] `share_unavailable` или
+  /// `save_unavailable`.
   Future<String?> shareTextFile(String name, String text);
 
   /// Названия стран на языке [lang]; кода, которого система не знает, в ответе нет.

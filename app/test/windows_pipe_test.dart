@@ -95,6 +95,8 @@ final _status = <String, Object?>{
   'place_pinned': false,
   'protocol_pinned': false,
   'feed_rev': 0,
+  'settings_apply': null,
+  'direct_net': null,
   'core': '0.2.0',
   'build': '0.1.20+21',
   'protocol': 1,
@@ -128,6 +130,7 @@ void main() {
     expect(s['x-max-hello-frame'], ipcMaxHelloFrame);
     expect(s['x-max-request-frame'], ipcMaxRequestFrame);
     expect(s['x-max-request-frame-by-method'], ipcMaxRequestFrameByMethod);
+    expect(s['x-max-start-feed-bytes'], ipcMaxStartFeedBytes);
     expect(s['x-request-budget'], ipcRequestBudget);
     expect(s['x-pipes'], {'cmd': ipcCmdPipe, 'events': ipcEventsPipe});
     expect(_enum('method'), [...ipcMethods]..sort());
@@ -168,7 +171,7 @@ void main() {
   });
 
   // Пределы запросов — те же, что у службы (core/winsvc, MaxRequestFrameFor): больше — отказ до отправки.
-  test('request limits: hello 4 KiB, commands 16 KiB, feed.start 12 MiB', () {
+  test('request limits: hello 4 KiB, commands 16 KiB, feed.start 2 MiB', () {
     final tooLarge = throwsA(
       isA<IpcError>().having((e) => e.code, 'code', 'ipc_frame_too_large'),
     );
@@ -182,15 +185,39 @@ void main() {
       ),
       tooLarge,
     );
-    final feed = 'a' * (1 << 20);
+    // Самый большой feed.start — лента ровно ipcMaxStartFeedBytes в base64 с подписью — помещается в предел метода.
+    final atLimit = feedStartParams(
+      Uint8List(ipcMaxStartFeedBytes),
+      expires: 1 << 40,
+      signature: 's' * 86,
+    );
+    final frame = encodeFrame(ipcRequest(1 << 52, 'feed.start', atLimit));
+    expect(frame.length, greaterThan(ipcMaxStartFeedBytes * 4 ~/ 3));
+    expect(frame.length - 4, lessThanOrEqualTo(ipcRequestLimit('feed.start')));
     expect(
-      encodeFrame(ipcRequest(2, 'feed.start', {'feed': feed})).length,
-      greaterThan(1 << 20),
+      ipcRequestBudget,
+      greaterThanOrEqualTo(2 * ipcRequestLimit('feed.start')),
     );
     expect(
-      () =>
-          encodeFrame(ipcRequest(2, 'feed.start', {'feed': 'a' * (12 << 20)})),
+      () => encodeFrame(ipcRequest(2, 'feed.start', {'feed': 'a' * (2 << 20)})),
       tooLarge,
+    );
+    // Лента на байт больше предела — отказ до кодирования, с кодом службы и размером.
+    expect(
+      () => feedStartParams(
+        Uint8List(ipcMaxStartFeedBytes + 1),
+        expires: 1,
+        signature: 's',
+      ),
+      throwsA(
+        isA<IpcError>()
+            .having((e) => e.code, 'code', 'start_feed_invalid')
+            .having(
+              (e) => e.message,
+              'message',
+              'the start feed is 1048577 bytes, limit 1048576',
+            ),
+      ),
     );
   });
 
@@ -423,6 +450,141 @@ void main() {
     }
   });
 
+  // Настройки устройства при подключённом VPN (полевой журнал 0.9.3): итог применения службой — тот же VpnSettingsApply,
+  // что у Android; его ждёт экран «Настройки устройства».
+  test('status from the service: settings_apply of the running vpn', () {
+    expect(vpnStatusFromService(_status).settingsApply, isNull);
+    final ok = vpnStatusFromService({
+      ..._status,
+      'state': 'connected',
+      'settings_apply': {'at_ms': 1700000000001, 'result': 'applied'},
+    }).settingsApply!;
+    expect(ok.atMillis, 1700000000001);
+    expect(ok.result, 'applied');
+    expect(ok.code, isNull);
+    final failed = vpnStatusFromService({
+      ..._status,
+      'state': 'failed',
+      'error_code': 'engine_start_failed',
+      'settings_apply': {
+        'at_ms': 1700000000002,
+        'result': 'failed',
+        'code': 'engine_start_failed',
+      },
+    }).settingsApply!;
+    expect(failed.result, 'failed');
+    expect(failed.code, 'engine_start_failed');
+    final results = _enumOf('settingsApply', 'result');
+    expect(results, ['applied', 'pending', 'failed']);
+    for (final bad in [
+      {'result': 'applied'},
+      {'at_ms': 'x', 'result': 'applied'},
+      {'at_ms': 1, 'result': 'failed', 'code': 5},
+      'applied',
+    ]) {
+      expect(
+        () => vpnStatusFromService({..._status, 'settings_apply': bad}),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'ipc_frame_invalid',
+          ),
+        ),
+      );
+    }
+  });
+
+  // Проверка сети мимо туннеля службой (полевой отчёт 07.11.2026: kill switch NordVPN закрывал TCP без VPN): поле
+  // direct_net по схеме, незнакомое — ipc_frame_invalid; контроллер отдаёт итог экранам, разрыв канала — итога нет.
+  test(
+    'status from the service: direct_net of the check outside the tunnel',
+    () async {
+      expect(directNetFromService(null), isNull);
+      expect(_enumOf('directNet', 'result'), [
+        for (final r in DirectNetResult.values) r.wire,
+      ]);
+      expect((_def('directNet')['required'] as List<Object?>).toSet(), {
+        'result',
+        'at_ms',
+        'blockers',
+      });
+      expect(
+        ((_def('directNet')['properties'] as Map<String, Object?>)['blockers']
+            as Map<String, Object?>)['maxItems'],
+        5,
+      );
+      final blocked = directNetFromService({
+        'result': 'tcp_blocked',
+        'at_ms': 1700000000003,
+        'blockers': ['NordVPN'],
+      })!;
+      expect(blocked.result, DirectNetResult.tcpBlocked);
+      expect(blocked.atMillis, 1700000000003);
+      expect(blocked.blockers, ['NordVPN']);
+      for (final bad in [
+        'tcp_blocked',
+        {'result': 'blocked', 'at_ms': 1, 'blockers': <Object?>[]},
+        {'result': 'ok', 'blockers': <Object?>[]},
+        {'result': 'ok', 'at_ms': 1},
+        {
+          'result': 'ok',
+          'at_ms': 1,
+          'blockers': [5],
+        },
+      ]) {
+        expect(
+          () => directNetFromService(bad),
+          throwsA(
+            isA<PlatformException>().having(
+              (e) => e.code,
+              'code',
+              'ipc_frame_invalid',
+            ),
+          ),
+          reason: '$bad',
+        );
+      }
+
+      final first = StreamController<Map<String, Object?>>();
+      final t = _FakeTransport(
+        {'status': _status},
+        eventStreams: [first.stream],
+      );
+      final log = AppLog();
+      final c = VpnController(
+        PipeVpnBridge(log: log, transport: t, eventsRetry: Duration.zero),
+        log,
+      );
+      addTearDown(c.dispose);
+      await c.start();
+      expect(c.directNet.value, isNull);
+      first.add({
+        'event': 'status',
+        'data': {
+          ..._status,
+          'direct_net': {
+            'result': 'tcp_blocked',
+            'at_ms': 1700000000003,
+            'blockers': ['NordVPN'],
+          },
+        },
+      });
+      await pumpEventQueue();
+      expect(c.directNet.value, blocked);
+      expect(
+        [for (final e in log.entries) e.message],
+        contains(
+          'vpn service: direct network check tcp_blocked (other programs: NordVPN)',
+        ),
+      );
+      // Разрыв канала: состояние службы неизвестно — итога проверки тоже нет.
+      await first.close();
+      await pumpEventQueue();
+      expect(c.directNet.value, isNull);
+    },
+  );
+
   test('controller on windows: status by events, connect through the service, reconnect after a break', () async {
     final first = StreamController<Map<String, Object?>>();
     final second = StreamController<Map<String, Object?>>();
@@ -625,6 +787,23 @@ void main() {
           .toSet(),
       t.params['feed.start']!.keys.toSet(),
     );
+    // Лента больше предела службы — отказ start_feed_invalid до отправки: служба запроса не видит.
+    t.params.remove('feed.start');
+    await expectLater(
+      b.handStartFeed(
+        Uint8List(ipcMaxStartFeedBytes + 1),
+        expires: 1793000000,
+        signature: 'c2ln',
+      ),
+      throwsA(
+        isA<PlatformException>().having(
+          (e) => e.code,
+          'code',
+          'start_feed_invalid',
+        ),
+      ),
+    );
+    expect(t.params.containsKey('feed.start'), isFalse);
     expect(
       (_def('logRetentionParams')['properties'] as Map<String, Object?>).keys
           .toSet(),

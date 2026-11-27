@@ -217,6 +217,30 @@ void WindowsShell::SendCommand(const std::string& command) {
       });
 }
 
+void WindowsShell::AskAppToQuit(const std::string& command) {
+  if (!events_ready_) {
+    // Интерфейс ещё не готов (до Start) или его оболочка не запустилась: отключить VPN некому — окно закрывается сразу,
+    // VPN остаётся как есть (его держит служба). Явный путь со строкой отладочного вывода.
+    Debug(command + " before the app is ready: quitting without disconnecting the vpn");
+    QuitNow();
+    return;
+  }
+  events_->OnTrayCommand(
+      command, [] {},
+      [this, command](const tayra::FlutterError& e) {
+        // Интерфейс команду не принял: закрыть его иначе нельзя — закрывается без отключения VPN (строка отладочного
+        // вывода с причиной).
+        Debug("tray command " + command + " not delivered: " + e.code() + " " +
+              e.message() + "; quitting without disconnecting the vpn");
+        QuitNow();
+      });
+}
+
+void WindowsShell::QuitNow() {
+  quitting_ = true;
+  ::PostMessageW(window_, WM_CLOSE, 0, 0);
+}
+
 void WindowsShell::ReportError(const std::string& place,
                                const std::string& message) {
   Debug(place + ": " + message);
@@ -274,12 +298,19 @@ std::optional<LRESULT> WindowsShell::HandleMessage(HWND window, UINT message,
   }
   switch (message) {
     case WM_CLOSE:
-      if (quitting_ || !close_to_tray_) return std::nullopt;
+      if (quitting_) return std::nullopt;
+      if (!close_to_tray_) {
+        // «Сворачивать в трей при закрытии окна» выключена: закрытие окна закрывает приложение — сначала интерфейс
+        // отключает VPN этого пользователя, затем вызывает Quit.
+        AskAppToQuit("close");
+        return 0;
+      }
       if (!tray_added_) {
         // Значка нет (панели задач нет, интерфейс его ещё не передал или раннер не ответил): спрятанное окно было бы
-        // не открыть — закрытие закрывает приложение, VPN работает дальше.
+        // не открыть — закрытие закрывает приложение (с отключением VPN, как выше).
         Debug("closing the window without a tray icon: the app quits instead of hiding");
-        return std::nullopt;
+        AskAppToQuit("close");
+        return 0;
       }
       if (!close_to_tray_from_app_) {
         Debug("closing the window before the app sent windows_close_to_tray: "
@@ -432,11 +463,10 @@ void WindowsShell::ShowMenu(int x, int y) {
       SendCommand("toggle");
       break;
     case kMenuQuit:
-      // Закрывается только интерфейс: VPN держит служба TayraVpn.
-      Debug("quit from the tray menu; the vpn keeps running");
-      SendCommand("quit");
-      quitting_ = true;
-      ::PostMessageW(window_, WM_CLOSE, 0, 0);
+      // «Закрыть приложение»: интерфейс отключает VPN этого пользователя через службу и затем вызывает Quit (служба
+      // TayraVpn остаётся запущенной — это служба Windows).
+      Debug("quit from the tray menu: the app disconnects the vpn, then quits");
+      AskAppToQuit("quit");
       break;
     default:
       break;
@@ -479,6 +509,12 @@ std::optional<tayra::FlutterError> WindowsShell::SetTray(
 std::optional<tayra::FlutterError> WindowsShell::SetCloseToTray(bool enabled) {
   close_to_tray_ = enabled;
   close_to_tray_from_app_ = true;
+  return std::nullopt;
+}
+
+std::optional<tayra::FlutterError> WindowsShell::Quit() {
+  Debug("the app asked to quit (the vpn of this user is disconnected or not its own)");
+  QuitNow();
   return std::nullopt;
 }
 

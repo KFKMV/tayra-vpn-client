@@ -364,7 +364,9 @@ func TestTunnelConfig(t *testing.T) {
 	}
 	b, _ := json.Marshal(c) //nolint:errcheck // карта из строк и чисел кодируется всегда
 	s := string(b)
-	order := []string{`"action":"sniff"`, `"action":"hijack-dns"`, `"ip_version":6`,
+	// Туннель без IPv6: шлюз IPv6 — до sniff (отказ по SYN, а не после рукопожатия), DNS по IPv6 — перехват.
+	order := []string{`{"action":"hijack-dns","ip_version":6,"port":53},{"action":"reject","ip_version":6},{"action":"sniff"}`,
+		`"action":"hijack-dns","mode":"or"`,
 		`"action":"reject","ip_cidr":["172.19.0.0/30","fdfe:dcba:9876::/126"],"port":853`, `"outbound":"vpn","port":853`,
 		`"ip_cidr":["10.168.3.0/24"],"outbound":"vpn"`,
 		`"ip_cidr":["192.168.0.0/16"],"outbound":"direct"`, `"maps.example.com"`, `"domain_suffix":["example.com"],"outbound":"vpn"`,
@@ -386,12 +388,14 @@ func TestTunnelConfig(t *testing.T) {
 	if strings.Contains(s, `"listen`) {
 		t.Errorf("config has a listening inbound: %s", s)
 	}
-	spec.IPv6 = true
+	// IPv6 в туннеле и у сети мимо туннеля — шлюза нет.
+	spec.IPv6, spec.DirectIPv6 = true, true
 	c, _ = singbox.Config(spec) //nolint:errcheck // тот же spec, что выше
 	b, _ = json.Marshal(c)      //nolint:errcheck // то же
 	if strings.Contains(string(b), `"ip_version":6`) || !strings.Contains(string(b), `"strategy":"prefer_ipv4"`) {
 		t.Errorf("ipv6 tunnel: %s", b)
 	}
+	spec.DirectIPv6 = false
 	spec.Routing.Final = "proxy"
 	if _, err := singbox.Config(spec); coreerr.Code(err) != coreerr.TunnelOptionsInvalid {
 		t.Errorf("unknown final: %v", err)
@@ -818,7 +822,10 @@ func TestDirectAppsConfig(t *testing.T) {
 		return string(b)
 	}
 	s := cfg()
-	order := []string{`"package_name":["c.game"]`, `"action":"sniff"`, `"action":"hijack-dns"`, `"ip_cidr":["10.168.3.0/24"],"outbound":"vpn"`,
+	// Без IPv6 у сети мимо туннеля: IPv6 приложения «напрямую» отклоняется по SYN (шлюз IPv6, до sniff).
+	order := []string{`"package_name":["c.game"]`, `{"action":"hijack-dns","ip_version":6,"port":53}`,
+		`{"action":"reject","ip_version":6,"package_name":["b.maps"]}`, `"action":"sniff"`, `"action":"hijack-dns","mode":"or"`,
+		`"ip_cidr":["10.168.3.0/24"],"outbound":"vpn"`,
 		`"ip_cidr":["192.168.1.0/24"],"outbound":"direct"`, `"action":"reject","ip_cidr":["10.0.0.0/8",`, `"outbound":"direct","package_name":["b.maps"]`,
 		`"domain_suffix":["example.com"],"outbound":"vpn"`}
 	last := -1

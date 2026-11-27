@@ -44,6 +44,10 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
+  /// Журналы, в которые уже записана строка «итоги проверок блокировки не запрашиваются» (платформа без них,
+  /// [PlatformFeatures.blockReports]): один раз за запуск приложения, а не при каждом обновлении экрана.
+  static final _blockReportsOffNoted = Expando<bool>('block reports off noted');
+
   /// Последняя записанная в журнал заметка о месте текущего входа ([connectedPlace]): экран перестраивается при каждом
   /// состоянии службы, строка пишется один раз на вход, а не при каждом перестроении.
   String? _placeNoteLogged;
@@ -85,13 +89,21 @@ class _HomeScreenState extends State<HomeScreen> {
     } on SessionLost {
       return;
     }
-    // Итоги проверок блокировки от службы — в очередь отчётов, затем очередь — на панель (S10).
-    final setting = a.deviceInfo?.settings['block_reports'];
-    await BlockReportIntake(s.vpn, s.reports, s.log).take(
-      deviceId: a.device?.id,
-      feed: a.feed,
-      reportsOn: setting is bool ? setting : null,
-    );
+    // Итоги проверок блокировки от службы — в очередь отчётов, затем очередь — на панель (S10). Нет проверок
+    // блокировок у службы платформы (Windows) — итоги не запрашиваются: строка журнала один раз за запуск.
+    if (s.platform.features.blockReports) {
+      final setting = a.deviceInfo?.settings['block_reports'];
+      await BlockReportIntake(s.vpn, s.reports, s.log).take(
+        deviceId: a.device?.id,
+        feed: a.feed,
+        reportsOn: setting is bool ? setting : null,
+      );
+    } else if (_blockReportsOffNoted[s.log] != true) {
+      _blockReportsOffNoted[s.log] = true;
+      s.log.info(
+        'block reports: not taken from the vpn service: ${s.platform.features.name} has no block checks in the service (in the plan)',
+      );
+    }
     final r = await s.reports.flush(s.api);
     if (r.sent + r.dropped > 0) {
       s.log.info(
@@ -110,7 +122,12 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       if (active) {
         // Постоянная VPN Android без паузы — сначала предупреждение (always_on_dialog.dart).
-        if (await confirmDisconnect(context, s)) await s.vpn.disconnect();
+        if (await confirmDisconnect(context, s)) {
+          // Строка журнала: служба пишет только «disconnect requested», а кто его попросил — видно здесь (кнопка экрана,
+          // трей, другой пользователь Windows).
+          s.log.info('vpn disconnect: the home screen button');
+          await s.vpn.disconnect();
+        }
       } else {
         await _connect(l, messenger);
       }
@@ -133,6 +150,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final l = AppLocalizations.of(context);
     final messenger = ScaffoldMessenger.of(context);
     try {
+      s.log.info('vpn disconnect: the home screen while the kill switch holds');
       await s.vpn.disconnect();
     } on VpnCommandError catch (e) {
       messenger.showSnackBar(SnackBar(content: Text(vpnErrorText(l, e.code))));
@@ -353,13 +371,27 @@ class _HomeScreenState extends State<HomeScreen> {
               children: [
                 UpdateBanner(services: s),
                 UpdateAvailableBanner(services: s),
-                if (s.route.offered)
+                // API не отвечает: «Сервис недоступен из этой сети» с «Подключить и повторить»; если служба видит, что
+                // соединения закрывает программа на компьютере (kill switch другого VPN), — это объяснение вместо
+                // него (direct_tcp_blocked, docs/05-errors.md), «Подключить и повторить» — если есть сохранённая лента.
+                if (s.route.offered || s.route.blockedLocally)
                   NoticeCard(
                     key: const Key('api-rescue'),
-                    text: l.homeApiUnreachable,
+                    text: s.route.blockedLocally
+                        ? errorText(
+                            l,
+                            code: 'direct_tcp_blocked',
+                            message: 'tcp is blocked on this computer',
+                            params: {
+                              'programs':
+                                  s.vpn.directNet.value?.blockers.join(', ') ??
+                                  '',
+                            },
+                          )
+                        : l.homeApiUnreachable,
                     critical: true,
-                    action: l.actionConnectAndRetry,
-                    onAction: _rescue,
+                    action: s.route.offered ? l.actionConnectAndRetry : null,
+                    onAction: s.route.offered ? _rescue : null,
                   ),
                 ApiRouteNote(services: s),
                 // Другой пользователь Windows настроил VPN: пояснение, а когда kill switch держит без туннеля — ещё и

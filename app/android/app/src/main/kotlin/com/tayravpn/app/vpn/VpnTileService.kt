@@ -25,8 +25,9 @@ object TileHub {
 
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
 
+    /** Плитка видит то же, что интерфейс: регулярная проверка работающего туннеля — «подключено» ([shown]). */
     fun publish(s: VpnState) {
-        state = s
+        state = s.shown()
         for (l in listeners) l()
     }
 

@@ -38,14 +38,23 @@ const (
 	// MaxRequestFrame — предел запроса после hello для всех методов, кроме feed.start: 16 КиБ (самый длинный —
 	// device.set с адресом ленты, сотни байт).
 	MaxRequestFrame = 16 << 10
-	// MaxStartFeedFrame — предел запроса feed.start: 12 МиБ — лента до service.FeedMaxBytes (8 МиБ) в base64 (≈10,7 МиБ)
-	// с подписью и сроком (TestStartFeedFrameFitsFeed).
-	MaxStartFeedFrame = 12 << 20
+	// MaxStartFeedBytes — предел стартовой ленты feed.start после декодирования base64: 1 МиБ (решение владельца
+	// 03.11.2026). Лента упаковки входа через бота помещается в одно сообщение Telegram вместе с сессией (VPN-system
+	// appbootstrap.MaxText — 3400 знаков после gzip и шифрования; длиннее — панель урезает ленту по местам): на деле
+	// несколько КиБ, а лента 40 нод × 10 входов и без сжатия — 182 КБ (замер 03.11.2026, docs/08, «Канал»). Больше —
+	// start_feed_invalid: длина base64 проверяется до декодирования, длина ленты — ещё раз после. Ленту, которую служба
+	// берёт с панели сама, этот предел не касается (service.FeedMaxBytes).
+	MaxStartFeedBytes = 1 << 20
+	// MaxStartFeedFrame — предел запроса feed.start: 2 МиБ — лента до MaxStartFeedBytes в base64 (1 398 104 байт) с
+	// подписью, сроком и JSON запроса (TestStartFeedFrameFitsFeed).
+	MaxStartFeedFrame = 2 << 20
 	// RequestBudget — сколько памяти все соединения обоих каналов вместе держат под тела запросов (от чтения тела до
-	// ответа): 16 МиБ. Не хватает — ipc_frame_too_large («no memory for the request now») и закрытие соединения: тело
-	// не читается. Без общего предела 32 соединения (maxConns на два канала) заняли бы 32 × предел кадра.
-	RequestBudget = 16 << 20
-	// FrameBodyTimeout — за сколько должно прийти тело кадра после заголовка: 10 с (локальный канал передаёт 12 МиБ за
+	// ответа): 4 МиБ — два самых больших запроса feed.start сразу (повтор, пока первый ещё не отвечен) или один такой и
+	// обычные запросы на всех 32 соединениях (maxConns на два канала: 2 МиБ + 32 × 16 КиБ = 2,5 МиБ). Не хватает —
+	// ipc_frame_too_large («no memory for the request now») и закрытие соединения: тело не читается. Без общего предела
+	// 32 соединения заняли бы 32 × предел кадра.
+	RequestBudget = 4 << 20
+	// FrameBodyTimeout — за сколько должно прийти тело кадра после заголовка: 10 с (локальный канал передаёт 2 МиБ за
 	// доли секунды). Дольше — соединение закрывается, память бюджета освобождается: клиент, который объявил длину и
 	// не шлёт тело, не держит бюджет.
 	FrameBodyTimeout = 10 * time.Second
@@ -163,7 +172,8 @@ const (
 	// CodeFrameInvalid — кадр не JSON нужной формы (нет id или method, лишние поля, params не того вида).
 	CodeFrameInvalid = "ipc_frame_invalid"
 	// CodeFrameTooLarge — длина кадра 0 или больше предела (MaxFrame у кадра службы, MaxHelloFrame у первого,
-	// MaxRequestFrameFor у запроса), или памяти под тело сейчас нет (RequestBudget).
+	// MaxRequestFrameFor у запроса), или памяти под тело сейчас нет (RequestBudget). Лента feed.start больше
+	// MaxStartFeedBytes в кадре до MaxStartFeedFrame — не этот код, а start_feed_invalid.
 	CodeFrameTooLarge = "ipc_frame_too_large"
 	// CodeInternal — паника или ошибка без кода в обработчике метода службы (место — в журнале службы).
 	CodeInternal = "internal_error"

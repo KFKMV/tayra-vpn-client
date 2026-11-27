@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tayra_vpn/l10n/app_localizations.dart';
 import 'package:tayra_vpn/src/app.dart';
 import 'package:tayra_vpn/src/errors/error_text.dart';
+import 'package:tayra_vpn/src/screens/device_settings_screen.dart';
 import 'package:tayra_vpn/src/screens/vpn_permission_intro.dart';
 
 import 'package:tayra_vpn/src/vpn/vpn_controller.dart';
@@ -654,6 +655,120 @@ void main() {
       expect(
         find.text('Settings applied. VPN is using the updated configuration.'),
         findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets('while the service applies the new settings the switches are locked with a progress bar; '
+      '“Settings applied” only on the result; timings in the log', (tester) async {
+    final p = panelWith();
+    final h = await openDeviceSettings(tester, p);
+    h.bridge.controller!.onStatus(vpnStatus(VpnStateKind.connected, since: 1));
+    await tester.pump();
+    // Лента после сохранения — новая (другой ETag): службе есть что применять.
+    p.routes['GET /sub/devtok11'] = (_) => reply(
+      200,
+      contract('native-v1-app-trojan-pinned'),
+      headers: {'etag': '"e9"'},
+    );
+    await tester.tap(find.byKey(const Key('setting-lan_bypass')));
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(p.lastBody('PATCH /v1/devices/11/settings'), {'lan_bypass': false});
+    SwitchListTile tile() => tester.widget<SwitchListTile>(
+      find.byKey(const Key('setting-lan_bypass')),
+    );
+    expect(find.byKey(const Key('device-settings-applying')), findsOneWidget);
+    expect(tile().onChanged, isNull);
+    // Служба меняет туннель: всё ещё применяется, сообщения нет.
+    h.bridge.controller!.onStatus(
+      vpnStatus(VpnStateKind.reconnecting, since: 1),
+    );
+    await tester.pump();
+    expect(tile().onChanged, isNull);
+    expect(find.textContaining('Settings applied'), findsNothing);
+    h.bridge.controller!.onStatus(
+      vpnStatus(
+        VpnStateKind.connected,
+        since: 1,
+        settingsApply: VpnSettingsApply(
+          atMillis: DateTime.now().millisecondsSinceEpoch,
+          result: 'applied',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Settings applied. VPN is using the updated configuration.'),
+      findsOneWidget,
+    );
+    expect(find.byKey(const Key('device-settings-applying')), findsNothing);
+    expect(tile().onChanged, isNotNull);
+    final log = h.services.log.entries.map((e) => e.message).join('\n');
+    expect(log, contains('device settings: PATCH answered in '));
+    expect(
+      log,
+      contains('device settings: the vpn service refreshed the feed in '),
+    );
+    expect(log, contains('(new feed)'));
+    expect(log, contains('device settings: the vpn service reported applied '));
+  });
+
+  testWidgets(
+    'while the service replaces the tunnel (reconnecting) nothing can be saved: a request then would wait for DNS',
+    (tester) async {
+      final p = panelWith();
+      final h = await openDeviceSettings(tester, p);
+      SwitchListTile tile() => tester.widget<SwitchListTile>(
+        find.byKey(const Key('setting-lan_bypass')),
+      );
+      h.bridge.controller!.onStatus(
+        vpnStatus(VpnStateKind.connected, since: 1),
+      );
+      await tester.pump();
+      expect(tile().onChanged, isNotNull);
+      h.bridge.controller!.onStatus(
+        vpnStatus(VpnStateKind.reconnecting, since: 1),
+      );
+      await tester.pump();
+      expect(tile().onChanged, isNull);
+      expect(find.byKey(const Key('device-settings-applying')), findsOneWidget);
+      h.bridge.controller!.onStatus(
+        vpnStatus(VpnStateKind.connected, since: 1),
+      );
+      await tester.pumpAndSettle();
+      expect(tile().onChanged, isNotNull);
+      expect(find.byKey(const Key('device-settings-applying')), findsNothing);
+      expect(p.requests('PATCH /v1/devices/11/settings'), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'no apply result from the service: the switches are available again after the wait, with a log line',
+    (tester) async {
+      final p = panelWith();
+      final h = await openDeviceSettings(tester, p);
+      h.bridge.controller!.onStatus(
+        vpnStatus(VpnStateKind.connected, since: 1),
+      );
+      await tester.pump();
+      p.routes['GET /sub/devtok11'] = (_) => reply(
+        200,
+        contract('native-v1-app-trojan-pinned'),
+        headers: {'etag': '"e9"'},
+      );
+      await tester.tap(find.byKey(const Key('setting-lan_bypass')));
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(find.byKey(const Key('device-settings-applying')), findsOneWidget);
+      await tester.pump(settingsApplyWait);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('device-settings-applying')), findsNothing);
+      expect(
+        h.services.log.entries.map((e) => e.message).join('\n'),
+        contains('no apply result from the vpn service in 60 s after saving'),
       );
     },
   );

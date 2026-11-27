@@ -63,7 +63,7 @@ func TestBlockAffected(t *testing.T) {
 	}
 	var all []blockTarget
 	for _, e := range es {
-		all = append(all, blockTarget{Target: targetOf(e), key: e.Key, node: e.Node})
+		all = append(all, blockTarget{Target: targetOf(e), key: e.Key, node: e.Node, profile: e.Profile})
 	}
 	me := all[0]
 	if z := otherZone(me, all); z != "lbl9.zone-b.test" {
@@ -79,6 +79,8 @@ func TestBlockAffected(t *testing.T) {
 		blockcheck.VerdictNodeLabel:    {"de-1/trojan", "de-1/xhttp", "de-1/hysteria2"},
 		blockcheck.VerdictSNIZone:      {"de-1/trojan", "de-1/xhttp", "de-1/hysteria2", "fi-1/trojan"},
 		blockcheck.VerdictUndetermined: {"de-1/trojan"},
+		// DPI узнаёт протокол, а не адрес: откладывается тот же профиль на всех нодах.
+		blockcheck.VerdictProtocolReset: {"de-1/trojan", "de-1/trojan-2", "fi-1/trojan"},
 	}
 	for v, want := range cases {
 		if got := affected(v, me, all); !slices.Equal(got, want) {

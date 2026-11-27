@@ -66,9 +66,11 @@ type Server struct {
 	budget      *frameBudget
 	bodyTimeout time.Duration
 
-	mu   sync.Mutex
-	vpn  func() service.Status
-	subs map[*subscriber]struct{}
+	mu  sync.Mutex
+	vpn func() service.Status
+	// direct — итог проверки сети мимо туннеля (DirectChecker.Result, поле direct_net); nil — проверки нет.
+	direct func() *DirectNet
+	subs   map[*subscriber]struct{}
 }
 
 // ServerOptions — параметры Server. Значений по умолчанию здесь нет: их задаёт Defaults и пишет в журнал при запуске.
@@ -118,23 +120,35 @@ func (s *Server) SetVPN(f func() service.Status) {
 	s.mu.Unlock()
 }
 
+// SetDirectNet — откуда брать итог проверки сети мимо туннеля для поля direct_net (DirectChecker.Result); nil — поля нет.
+func (s *Server) SetDirectNet(f func() *DirectNet) {
+	s.mu.Lock()
+	s.direct = f
+	s.mu.Unlock()
+}
+
 // Status — текущее состояние службы для вызывающего c (ответ status и первое событие канала events).
 func (s *Server) Status(c Caller) Status {
 	s.mu.Lock()
-	f := s.vpn
+	f, d := s.vpn, s.direct
 	s.mu.Unlock()
 	st := s.base
 	if f != nil {
 		st.Status = f()
 	}
+	if d != nil {
+		st.DirectNet = d()
+	}
 	st.Owner = s.access.Relation(c)
 	return st
 }
 
-// WithVPN — состояние службы с данным состоянием VPN для вызывающего c (данные события status).
-func (s *Server) WithVPN(v service.Status, c Caller) Status {
+// withVPN — состояние службы с данным состоянием VPN v и итогом проверки сети d для вызывающего c (данные события
+// status).
+func (s *Server) withVPN(v service.Status, d *DirectNet, c Caller) Status {
 	st := s.base
 	st.Status = v
+	st.DirectNet = d
 	st.Owner = s.access.Relation(c)
 	return st
 }
@@ -145,11 +159,14 @@ func (s *Server) WithVPN(v service.Status, c Caller) Status {
 type Status struct {
 	service.Status
 	// Owner — кем вызывающий приходится владельцу устройства: none, self, other (Owner.Relation).
-	Owner    string            `json:"owner"`
-	Core     string            `json:"core"`
-	Build    string            `json:"build"`
-	Protocol int               `json:"protocol"`
-	Engines  []coreinfo.Engine `json:"engines"`
+	Owner string `json:"owner"`
+	// DirectNet — итог проверки сети мимо туннеля, пока VPN не подключён (netcheck.go); нет — проверки не было или VPN
+	// с тех пор подключался.
+	DirectNet *DirectNet        `json:"direct_net,omitempty"`
+	Core      string            `json:"core"`
+	Build     string            `json:"build"`
+	Protocol  int               `json:"protocol"`
+	Engines   []coreinfo.Engine `json:"engines"`
 }
 
 // ServeCmd — канал команд: hello с проверкой клиента, затем запрос — ответ до закрытия клиентом или ctx. Соединение
@@ -363,9 +380,16 @@ func (s *Server) Publish(event string, data any) error {
 // PublishStatus — событие status с состоянием VPN v: каждому подписчику — со своим полем owner.
 func (s *Server) PublishStatus(v service.Status) error {
 	s.mu.Lock()
+	d := s.direct
+	s.mu.Unlock()
+	var direct *DirectNet
+	if d != nil {
+		direct = d()
+	}
+	s.mu.Lock()
 	defer s.mu.Unlock()
 	for sub := range s.subs {
-		b, err := encodeEvent(EventStatus, s.WithVPN(v, sub.caller))
+		b, err := encodeEvent(EventStatus, s.withVPN(v, direct, sub.caller))
 		if err != nil {
 			return err
 		}

@@ -170,7 +170,8 @@ void main() {
     expect(view.tooltip, isNot(contains('vless')));
     expect(view.openLabel, 'Открыть Tayra');
     expect(view.toggleLabel, 'Отключить');
-    expect(view.quitLabel, 'Закрыть приложение (VPN продолжит работать)');
+    // Текст пункта — из словаря (ARB — экспорт VPN-system): «Закрыть приложение» отключает VPN и закрывает приложение.
+    expect(view.quitLabel, l.trayQuit);
     final holding = trayViewFor(
       l: l,
       status: vpnStatus(VpnStateKind.failed, hold: _holding),

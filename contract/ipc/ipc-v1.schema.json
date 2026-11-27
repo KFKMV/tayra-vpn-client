@@ -2,15 +2,16 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tayravpn.com/contract/ipc/ipc-v1.schema.json",
   "title": "Tayra Windows IPC, protocol 1",
-  "description": "Messages between Tayra.exe and the TayraVpn service over \\\\.\\pipe\\TayraVpn\\cmd and \\\\.\\pipe\\TayraVpn\\events. Frame: uint32 little-endian body length, then the UTF-8 JSON body. Limits: service frames (responses, events) 1..16777216 (x-max-frame); the first client frame (hello) 1..4096 (x-max-hello-frame); later requests 1..16384 (x-max-request-frame) except the methods in x-max-request-frame-by-method; request bodies of all connections together hold at most x-request-budget bytes. See README.md.",
+  "description": "Messages between Tayra.exe and the TayraVpn service over \\\\.\\pipe\\TayraVpn\\cmd and \\\\.\\pipe\\TayraVpn\\events. Frame: uint32 little-endian body length, then the UTF-8 JSON body. Limits: service frames (responses, events) 1..16777216 (x-max-frame); the first client frame (hello) 1..4096 (x-max-hello-frame); later requests 1..16384 (x-max-request-frame) except the methods in x-max-request-frame-by-method; the feed of feed.start after base64 decoding 1..1048576 (x-max-start-feed-bytes, larger: start_feed_invalid); request bodies of all connections together hold at most x-request-budget bytes. See README.md.",
   "x-protocol": 1,
   "x-max-frame": 16777216,
   "x-max-hello-frame": 4096,
   "x-max-request-frame": 16384,
   "x-max-request-frame-by-method": {
-    "feed.start": 12582912
+    "feed.start": 2097152
   },
-  "x-request-budget": 16777216,
+  "x-max-start-feed-bytes": 1048576,
+  "x-request-budget": 4194304,
   "x-pipes": {
     "cmd": "\\\\.\\pipe\\TayraVpn\\cmd",
     "events": "\\\\.\\pipe\\TayraVpn\\events"
@@ -55,7 +56,7 @@
       ]
     },
     "errorCode": {
-      "description": "Codes of the channel. Core codes (core/coreerr) and service codes (core/service: feed_source_invalid, wg_key_store_failed, device_id_unavailable, ...; docs/05-errors.md) come in the same field. vpn_not_owner: the device of this computer belongs to another Windows user (only hello and status are allowed). start_feed_*: feed.start refused (start_feed_off: no panel key in this build; start_feed_invalid: params of a wrong form; start_feed_signature_invalid: the signature does not match a panel key of the build for the device feed url; start_feed_expired: the package expired).",
+      "description": "Codes of the channel. Core codes (core/coreerr) and service codes (core/service: feed_source_invalid, wg_key_store_failed, device_id_unavailable, ...; docs/05-errors.md) come in the same field. vpn_not_owner: the device of this computer belongs to another Windows user (only hello and status are allowed). start_feed_*: feed.start refused (start_feed_off: no panel key in this build; start_feed_invalid: params of a wrong form, or the feed is larger than x-max-start-feed-bytes; start_feed_signature_invalid: the signature does not match a panel key of the build for the device feed url; start_feed_expired: the package expired).",
       "enum": [
         "ipc_version_mismatch",
         "ipc_client_rejected",
@@ -452,6 +453,12 @@
           "minimum": 0,
           "description": "Number of the saved feed: grows with every new feed and when it is removed; on a change the interface reads feed.state."
         },
+        "settings_apply": {
+          "$ref": "#/$defs/settingsApply"
+        },
+        "direct_net": {
+          "$ref": "#/$defs/directNet"
+        },
         "core": {
           "type": "string"
         },
@@ -466,6 +473,67 @@
           "items": {
             "$ref": "#/$defs/engine"
           }
+        }
+      }
+    },
+    "directNet": {
+      "description": "Result of the last check of the network outside the tunnel (core/winsvc/netcheck.go; docs/08, \"Direct network check\"): the service runs it while the VPN is disconnected or failed and its kill switch is off, at start, on a network change, after disconnecting and every minute while the result is not ok. Absent: no check since the service started, or the VPN was connecting or connected since (the result is stale). No host names or addresses.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "result",
+        "at_ms",
+        "blockers"
+      ],
+      "properties": {
+        "result": {
+          "enum": [
+            "ok",
+            "no_network",
+            "dns_failed",
+            "tcp_blocked",
+            "feed_unreachable"
+          ],
+          "description": "ok: DNS and TCP 443 to the feed host work; no_network: no default route outside the tunnel; dns_failed: no name resolves through the system DNS; tcp_blocked: the route and DNS work but TCP 443 opens to no host (a filter on this computer, such as the kill switch of another VPN, or the network before it); feed_unreachable: the probe host answers, the feed host does not (the service is blocked in this network)."
+        },
+        "at_ms": {
+          "type": "integer",
+          "description": "When the check ended, ms of the epoch."
+        },
+        "blockers": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "type": "string"
+          },
+          "description": "Names of WFP providers of other programs with block filters at ALE connect (for example NordVPN), read when the result is not ok; empty: none, or the list was not read (the reason is in the service log). Names only."
+        }
+      }
+    },
+    "settingsApply": {
+      "description": "Result of applying new device settings by the running VPN (core/service.SettingsApply; the same as settingsApply of the Android service): a new feed with other settings came while the VPN was connected or connecting. Absent: nothing like that since the service started.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "at_ms",
+        "result"
+      ],
+      "properties": {
+        "at_ms": {
+          "type": "integer",
+          "description": "When, ms of the epoch; grows with every result (the settings screen waits for a result newer than its save)."
+        },
+        "result": {
+          "enum": [
+            "applied",
+            "pending",
+            "failed"
+          ],
+          "description": "applied: the tunnel runs on the new feed without disconnecting; pending: the VPN is connecting or checking, the feed is applied once connected; failed: not applied (code): the tunnel on the new feed did not come up (the VPN failed, the kill switch holds)."
+        },
+        "code": {
+          "type": "string",
+          "description": "Code of the failure (docs/05-errors.md) when result is failed."
         }
       }
     },
@@ -768,7 +836,7 @@
         "feed": {
           "type": "string",
           "contentEncoding": "base64",
-          "description": "native-v1 feed bytes exactly as signed"
+          "description": "native-v1 feed bytes exactly as signed: 1..x-max-start-feed-bytes bytes after decoding (base64 longer than that of a feed of the limit is refused before decoding)"
         },
         "expires": {
           "type": "integer",

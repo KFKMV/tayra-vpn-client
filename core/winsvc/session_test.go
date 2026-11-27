@@ -414,12 +414,13 @@ type methodsRunner struct{}
 func (methodsRunner) Start(context.Context, []byte, string) error {
 	return errors.New("not in this test")
 }
-func (methodsRunner) Hold([]byte) error                   { return nil }
-func (methodsRunner) Select(string) error                 { return nil }
-func (methodsRunner) Probe(context.Context, string) error { return nil }
-func (methodsRunner) Stop(bool) error                     { return nil }
-func (methodsRunner) Leftover() (bool, error)             { return false, nil }
-func (methodsRunner) NetworkUp() bool                     { return true }
+func (methodsRunner) Hold([]byte) error                    { return nil }
+func (methodsRunner) Select(string) error                  { return nil }
+func (methodsRunner) Probe(context.Context, string) error  { return nil }
+func (methodsRunner) Stop(bool) error                      { return nil }
+func (methodsRunner) Leftover() (bool, error)              { return false, nil }
+func (methodsRunner) NetworkUp() bool                      { return true }
+func (methodsRunner) RestartNeeded(context.Context) string { return "" }
 
 // TestVPNMethods — команды канала: device.set проверяет адрес (код службы feed_source_invalid, адреса в ответе нет),
 // status говорит, что адрес есть (сам адрес — нет), connect без ленты кончается отказом с кодом в status, wg.key отдаёт

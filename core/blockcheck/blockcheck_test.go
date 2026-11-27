@@ -25,6 +25,11 @@ type panelStand struct {
 }
 
 func newPanelStand(t *testing.T, rule func(string) action, freeze int64) panelStand {
+	return newPanelStandTransfer(t, rule, &dpi{freezeAfter: freeze})
+}
+
+// newPanelStandTransfer — стенд, где передачу данных через вход (проверка 6) ведёт свой DPI transfer.
+func newPanelStandTransfer(t *testing.T, rule func(string) action, transfer *dpi) panelStand {
 	t.Helper()
 	ca := newCA(t)
 	d := &dpi{rule: rule}
@@ -32,8 +37,8 @@ func newPanelStand(t *testing.T, rule func(string) action, freeze int64) panelSt
 	neutral := tlsServer(t, plainTLS(t, ca, "neutral.test"))
 	body := bigBody(t, ca, 256<<10)
 	s := panelStand{node: d.front(t, node), neutral: d.front(t, neutral), ca: ca, d: d}
-	// Передача данных идёт через тот же DPI к «ноде», которая отдаёт тело (имя transfer.test DPI пропускает).
-	s.transfer = (&dpi{freezeAfter: freeze}).front(t, body)
+	// Передача данных идёт через свой DPI к «ноде», которая отдаёт тело.
+	s.transfer = transfer.front(t, body)
 	return s
 }
 
@@ -129,6 +134,31 @@ func TestPanelVerdicts(t *testing.T) {
 				t.Fatalf("results %s, want %s", got, c.results)
 			}
 		})
+	}
+}
+
+// Полевые отчёты 11–12.11.2026: Trojan, AnyTLS, ShadowTLS — «1:ok,2:ok,3:ok,4:tls_error,…,6:reset». TCP и рукопожатие
+// с рабочим именем проходят (ошибка TLS в 4 — ожидаемый отказ ноды на чужое имя), а данные через вход DPI обрывает: он
+// узнал протокол после рукопожатия. Вывод — «протокол узнан и оборван» (protocol_reset), а не «не определено».
+func TestProtocolReset(t *testing.T) {
+	cutAll := &dpi{rule: func(string) action { return rst }}
+	s := newPanelStandTransfer(t, nil, cutAll)
+	rep := s.run(t, s.target())
+	if rep.Verdict != VerdictProtocolReset || results(rep) != "ok,ok,ok,tls_error,ok,reset" {
+		t.Fatalf("panel_tls: %s", rep)
+	}
+	// Донор (ShadowTLS, Reality): то же — рукопожатие с именем донора проходит, передача обрывается.
+	ca := newCA(t)
+	donor := tlsServer(t, plainTLS(t, ca, "donor.test"))
+	neutral := tlsServer(t, plainTLS(t, ca, "neutral.test"))
+	body := bigBody(t, ca, 256<<10)
+	rep, err := Run(context.Background(), Target{Class: ClassDonorTLS, Server: donor, ServerName: "donor.test"},
+		testOptions(neutral), env(ca, (&dpi{rule: func(string) action { return rst }}).front(t, body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Verdict != VerdictProtocolReset || results(rep) != "ok,ok,skipped,tls_error,tls_error,reset" {
+		t.Fatalf("donor_tls: %s", rep)
 	}
 }
 
@@ -308,8 +338,19 @@ func TestDecideBranches(t *testing.T) {
 		{ClassPanelTLS, NeutralZonePasses, VerdictUndetermined, mk("ok", "reset", "reset", "reset", "skipped", "ok")},
 		{ClassPanelTLS, NeutralUnreachable, VerdictUndetermined, mk("ok", "reset", "reset", "reset", "reset", "ok")},
 		{ClassPanelTLS, NeutralNotNeeded, VerdictUndetermined, mk("ok", "reset", "tls_error", "ok", "ok", "ok")},
+		// Без имени нет рукопожатия самой ноды: обрыв передачи — «не определено», а не «протокол узнан».
 		{ClassPlain, NeutralNotNeeded, VerdictUndetermined, mk("ok", "skipped", "skipped", "skipped", "skipped", "reset")},
 		{ClassPanelTLS, NeutralNotNeeded, VerdictUndetermined, mk("ok")},
+		// Полевые наборы 11–12.11.2026 (Trojan, AnyTLS; ShadowTLS с обрывом и с ошибкой TLS в 4; TUIC по QUIC).
+		{ClassPanelTLS, NeutralNotNeeded, VerdictProtocolReset, mk("ok", "ok", "ok", "tls_error", "skipped", "reset")},
+		{ClassDonorTLS, NeutralNotNeeded, VerdictProtocolReset, mk("ok", "ok", "skipped", "reset", "tls_error", "reset")},
+		{ClassDonorTLS, NeutralNotNeeded, VerdictProtocolReset, mk("ok", "ok", "skipped", "tls_error", "tls_error", "reset")},
+		{ClassNamedTLS, NeutralNotNeeded, VerdictProtocolReset, mk("ok", "ok", "skipped", "tls_error", "ok", "reset")},
+		// Передача не дошла по сроку — это не обрыв: «не определено»; передачи не было — тоже.
+		{ClassPanelTLS, NeutralNotNeeded, VerdictUndetermined, mk("ok", "ok", "ok", "tls_error", "skipped", "timeout")},
+		{ClassPanelTLS, NeutralNotNeeded, VerdictUndetermined, mk("ok", "ok", "ok", "tls_error", "skipped", "skipped")},
+		// Рабочее имя режут — вывод по имени, а не по передаче.
+		{ClassPanelTLS, NeutralNotNeeded, VerdictOneName, mk("ok", "reset", "ok", "tls_error", "skipped", "reset")},
 	}
 	for i, c := range cases {
 		if got := Decide(c.class, c.c, c.neutral); got != c.want {

@@ -72,6 +72,7 @@ void _startDesktop(AppServices s) {
     account: s.account,
     settings: s.settings,
     log: s.log,
+    showMessage: s.showMessage,
   );
   s.desktop = shell;
   unawaited(

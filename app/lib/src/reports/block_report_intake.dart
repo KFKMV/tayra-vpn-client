@@ -9,7 +9,9 @@
 //   - настройка устройства «Отчёты о блокировках» (`block_reports`) выключена — итог в очередь не ставится, служба его
 //     удаляет (строка в журнале); настройка не загружена — отчёт ставится, панель ответит `block_reports_off`, если
 //     она выключена (очередь удалит его с причиной);
-//   - отчёт не той формы — ошибка программы: строка `error`, итог удаляется (повтор его не исправит).
+//   - отчёт не той формы — ошибка программы: строка `error`, итог удаляется (повтор его не исправит);
+//   - вывод, которого панель ещё не принимает ([panelPendingVerdicts]), уходит с `undetermined` и строкой в журнале:
+//     иначе панель отклонила бы отчёт целиком (`report_invalid`), а проверки 1–6 в нём — как есть.
 
 import 'package:tayra_api/tayra_api.dart';
 
@@ -37,6 +39,12 @@ class BlockReportIntake {
   final BlockReportSource _source;
   final BlockReportQueue _queue;
   final AppLog _log;
+
+  /// Выводы службы, которых панель пока не принимает (VPN-system `clientreports.Verdicts`, OpenAPI `BlockReport.verdict`),
+  /// и что уходит вместо них. `protocol_reset` (25.11.2026, core/blockcheck) — до изменения панели: отчёт уходит с
+  /// `undetermined`, по проверкам 1–6 (проверка 2 — `ok`, 6 — `reset`) панель видит обрыв. Убрать запись, когда панель примет вывод
+  /// (docs/07-configuration.md, «Проверки блокировок»).
+  static const panelPendingVerdicts = {'protocol_reset': 'undetermined'};
 
   /// Версия приложения в отчёте (`client_version`), как в User-Agent: `0.1.4 (5)`.
   static const clientVersion = '$appVersionName ($appVersionCode)';
@@ -81,6 +89,11 @@ class BlockReportIntake {
       if (name == null) {
         _log.warn(
           'block report ${r.reportId}: entry ${r.node}/${r.endpointId} is not in the feed now, sent without its name',
+        );
+      }
+      if (panelPendingVerdicts[r.verdict] case final sent?) {
+        _log.info(
+          'block report ${r.reportId}: verdict ${r.verdict} is sent as $sent: the panel does not accept it yet (checks 1-6 as they are)',
         );
       }
       try {
@@ -129,7 +142,7 @@ class BlockReportIntake {
               ms: c.ms,
             ),
         ],
-        verdict: r.verdict,
+        verdict: panelPendingVerdicts[r.verdict] ?? r.verdict,
         fallback: r.fallback,
       );
 

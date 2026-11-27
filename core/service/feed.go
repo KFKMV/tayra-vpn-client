@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -143,6 +144,27 @@ type FeedView struct {
 	ErrorCode       string `json:"error_code,omitempty"`
 }
 
+// FeedHost — хост и порт адреса ленты устройства (без схемы, пути и токена) для проверки сети мимо туннеля службы
+// Windows (core/winsvc, netcheck.go): порт — из адреса, нет в адресе — 443 (https). Адреса нет — feed_source_missing.
+// Хост — параметр сервера: в журнал он не пишется.
+func (m *Machine) FeedHost() (string, int, error) {
+	src, err := m.source()
+	if err != nil {
+		return "", 0, err
+	}
+	u, err := url.Parse(src.FeedURL)
+	if err != nil || u.Hostname() == "" {
+		return "", 0, &CodeError{Code: CodeFeedSourceInvalid, Message: "the saved feed url has no host"}
+	}
+	port := 443
+	if p := u.Port(); p != "" {
+		if port, err = strconv.Atoi(p); err != nil || port <= 0 || port > 65535 {
+			return "", 0, &CodeError{Code: CodeFeedSourceInvalid, Message: "the saved feed url has an invalid port"}
+		}
+	}
+	return u.Hostname(), port, nil
+}
+
 // Feed — сохранённая лента и итог последнего запроса (feed.state): без запроса к панели.
 func (m *Machine) Feed() FeedView {
 	return m.feedView(m.saved())
@@ -163,7 +185,8 @@ func (m *Machine) feedView(saved savedFeed, have bool) FeedView {
 // RefreshFeed — запрос ленты по ETag сейчас (feed.refresh: экраны «Подключить», места, протоколы, настройки устройства).
 // Отказ запроса — не ошибка, а ErrorCode в ответе с сохранённой лентой (как refreshFeed Android); ошибка — только сбой
 // хранилища. Новая лента сохраняется (номер ленты в состоянии растёт); при отключённом VPN — и варианты в состоянии,
-// при подключённом туннель её применит при следующем подключении (docs/08, «Служба: автомат»).
+// при подключённом или подключающемся VPN её применяет работающий туннель (feedArrived, apply.go; docs/08, «Служба:
+// автомат»).
 func (m *Machine) RefreshFeed(ctx context.Context) (FeedView, error) {
 	m.fetchMu.Lock()
 	defer m.fetchMu.Unlock()
@@ -188,7 +211,7 @@ func (m *Machine) RefreshFeed(ctx context.Context) (FeedView, error) {
 		m.noteFeedErr("")
 		saved, have = m.keepFeed(body, etag), true
 		m.log.Log(engine.LevelInfo, fmt.Sprintf("feed refresh: answered in %d ms: new feed (%d bytes)", time.Since(start).Milliseconds(), len(body)))
-		m.adoptIdle(body)
+		m.feedArrived(body)
 	case err == nil:
 		// 304 без сохранённой ленты: ответ не по правилам (запрос шёл без If-None-Match).
 		m.noteFeedErr(FeedResponseInvalid)
@@ -220,14 +243,14 @@ func (m *Machine) AdoptStartFeed(body []byte, verify func(feedURL string) error)
 		return FeedView{}, err
 	}
 	saved := m.keepFeed(body, "")
-	m.adoptIdle(body)
+	m.feedArrived(body)
 	m.log.Log(engine.LevelInfo, fmt.Sprintf("start feed of the bot sign-in package adopted (%d bytes, signed by the panel): "+
 		"the full feed comes with the next request to the device feed url", len(body)))
 	return m.feedView(saved, true), nil
 }
 
-// adoptIdle — новая лента в состоянии (варианты, выбор), пока VPN не подключается и не подключён: подключённый туннель
-// работает по своей ленте до следующего подключения. Лента не разбирается — строка журнала, состояние прежнее.
+// adoptIdle — новая лента в состоянии (варианты, выбор), пока VPN не подключается и не подключён (подключённый или
+// подключающийся применяет её сам: applyFeed, apply.go). Лента не разбирается — строка журнала, состояние прежнее.
 func (m *Machine) adoptIdle(body []byte) {
 	if st := m.Status().State; st != StateDisconnected && st != StateFailed {
 		return

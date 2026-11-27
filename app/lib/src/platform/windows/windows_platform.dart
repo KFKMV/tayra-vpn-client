@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:file_selector_platform_interface/file_selector_platform_interface.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -86,22 +87,41 @@ class WindowsPlatform implements PlatformBridge {
     }
   }
 
-  /// Журнал — файлом в «Загрузки» пользователя (FOLDERID_Downloads через path_provider): окно «Поделиться» Windows
-  /// файл из памяти не принимает («Не удалось показать все способы», проверка владельца 03.11.2026). Файл с тем же
-  /// именем перезаписывается — это тот же журнал той же версии. Отказ — `save_unavailable` со строкой в журнале.
+  /// Журнал — файлом, место выбирает пользователь в окне Windows «Сохранить как» (решение владельца 05.11.2026: молча
+  /// класть в «Загрузки» плохо); окно открывается в папке «Загрузки» с именем [name]. Окно «Поделиться» Windows файл из
+  /// памяти не принимает (проверка 03.11.2026). Пользователь закрыл окно — null и строка журнала, файл не пишется.
+  /// Отказ окна или записи — `save_unavailable` со строкой в журнале.
   @override
   Future<String?> shareTextFile(String name, String text) async {
+    final FileSaveLocation? where;
     try {
-      final dir = await getDownloadsDirectory();
-      if (dir == null) {
-        throw const FileSystemException('the Downloads folder is unknown');
-      }
-      final file = File('${dir.path}${Platform.pathSeparator}$name');
+      final downloads = await getDownloadsDirectory();
+      where = await FileSelectorPlatform.instance.getSaveLocation(
+        options: SaveDialogOptions(
+          initialDirectory: downloads?.path,
+          suggestedName: name,
+        ),
+        acceptedTypeGroups: const [
+          XTypeGroup(label: 'Text', extensions: ['txt']),
+        ],
+      );
+    } on Object catch (e) {
+      _log.error('the save dialog for the log file did not open', e);
+      throw PlatformCommandError('save_unavailable', '$e');
+    }
+    if (where == null) {
+      _log.info('log file not saved: the save dialog was closed');
+      return null;
+    }
+    try {
+      final file = File(where.path);
       await file.writeAsString(text, flush: true);
-      _log.info('log file saved to the Downloads folder: $name');
+      _log.info(
+        'log file saved where the user chose: ${file.uri.pathSegments.last}',
+      );
       return file.path;
     } on Object catch (e) {
-      _log.error('log file is not saved to the Downloads folder', e);
+      _log.error('log file is not saved', e);
       throw PlatformCommandError('save_unavailable', '$e');
     }
   }

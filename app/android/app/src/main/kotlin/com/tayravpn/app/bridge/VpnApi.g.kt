@@ -613,7 +613,7 @@ data class VpnHold (
  * Generated class from Pigeon that represents data sent in messages.
  */
 data class VpnBlockCheck (
-  /** ip_port, one_name, node_label, sni_zone, throttling, undetermined (VPN-system docs/19). */
+  /** ip_port, one_name, node_label, sni_zone, throttling, protocol_reset, undetermined (VPN-system docs/19; docs/07). */
   val verdict: String,
   val atMillis: Long,
   /** Подпись протокола и место проверенного варианта. */

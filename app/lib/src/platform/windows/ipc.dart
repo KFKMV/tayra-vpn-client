@@ -17,11 +17,16 @@ const ipcMaxHelloFrame = 4 << 10;
 /// Предел запроса после `hello` — 16 КиБ, кроме методов из [ipcMaxRequestFrameByMethod].
 const ipcMaxRequestFrame = 16 << 10;
 
-/// Свои пределы запроса: `feed.start` несёт ленту до 8 МиБ в base64 — 12 МиБ.
-const ipcMaxRequestFrameByMethod = {'feed.start': 12 << 20};
+/// Свои пределы запроса: `feed.start` несёт ленту до [ipcMaxStartFeedBytes] в base64 с подписью — 2 МиБ.
+const ipcMaxRequestFrameByMethod = {'feed.start': 2 << 20};
 
-/// Сколько памяти служба держит под тела запросов всех соединений вместе — 16 МиБ (`RequestBudget`).
-const ipcRequestBudget = 16 << 20;
+/// Предел стартовой ленты `feed.start` после декодирования base64 — 1 МиБ (`MaxStartFeedBytes` службы,
+/// `x-max-start-feed-bytes`): лента упаковки бота — несколько КиБ (одно сообщение Telegram), 40 нод × 10 входов —
+/// 182 КБ.
+const ipcMaxStartFeedBytes = 1 << 20;
+
+/// Сколько памяти служба держит под тела запросов всех соединений вместе — 4 МиБ (`RequestBudget`).
+const ipcRequestBudget = 4 << 20;
 
 /// Предел запроса метода [method] (как `MaxRequestFrameFor` службы).
 int ipcRequestLimit(String method) => method == 'hello'
@@ -139,6 +144,23 @@ Uint8List encodeFrame(Map<String, Object?> message) {
   ByteData.sublistView(out).setUint32(0, body.length, Endian.little);
   out.setRange(4, out.length, body);
   return out;
+}
+
+/// Параметры `feed.start`: лента как есть (base64), срок упаковки и подпись панели. Лента больше
+/// [ipcMaxStartFeedBytes] — [IpcError] `start_feed_invalid` здесь, до кодирования и отправки: служба её всё равно не
+/// примет, а урезать подписанную ленту нельзя (подпись — над всеми байтами).
+Map<String, Object?> feedStartParams(
+  Uint8List feed, {
+  required int expires,
+  required String signature,
+}) {
+  if (feed.length > ipcMaxStartFeedBytes) {
+    throw IpcError(
+      'start_feed_invalid',
+      'the start feed is ${feed.length} bytes, limit $ipcMaxStartFeedBytes',
+    );
+  }
+  return {'feed': base64.encode(feed), 'expires': expires, 'sig': signature};
 }
 
 /// Длина тела по заголовку кадра службы; 0 или больше [ipcMaxFrame] — [IpcError] `ipc_frame_too_large`.

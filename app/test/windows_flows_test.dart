@@ -546,6 +546,90 @@ void main() {
     },
   );
 
+  // Полевой отчёт 07.11.2026 (0.9.3+25): после перезагрузки kill switch NordVPN закрывал TCP программ без VPN, а экран
+  // говорил только «Сервис недоступен из этой сети». Служба видит это проверкой сети мимо туннеля (direct_net): экран
+  // объясняет, что соединения блокирует другая программа (direct_tcp_blocked); проверок блокировок у службы Windows нет —
+  // итоги у неё не запрашиваются (без строки ERROR в журнале).
+  testWidgets(
+    'windows: another program blocks connections without the vpn — the home screen says so',
+    (tester) async {
+      final p = FakePanel()..reachable = (_) => false;
+      final svc = FakeWindowsService(p.client())
+        ..owner = windowsUserA
+        ..feedUrl = 'https://sub.example.net/sub/devtok11?format=native-v1'
+        ..feed = Uint8List.fromList(
+          utf8.encode(contract('native-v1-app-trojan-pinned')),
+        )
+        ..directNet = {
+          'result': 'tcp_blocked',
+          'at_ms': 1700000000003,
+          'blockers': ['NordVPN'],
+        };
+      final h = await windowsHarness(
+        panel: p,
+        service: svc,
+        token: 't',
+        device: deviceRecord(),
+      );
+      await tester.pumpWidget(TayraApp(services: h.services));
+      await tester.pumpAndSettle();
+      final l = await AppLocalizations.delegate.load(const Locale('en'));
+      final card = find.byKey(const Key('api-rescue'));
+      expect(card, findsOneWidget);
+      expect(
+        find.descendant(
+          of: card,
+          matching: find.text(l.errorDirectTcpBlockedBy('NordVPN')),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text(l.homeApiUnreachable), findsNothing);
+      // Сохранённая лента есть: «Подключить и повторить» остаётся.
+      expect(
+        find.descendant(of: card, matching: find.text(l.actionConnectAndRetry)),
+        findsOneWidget,
+      );
+      // Имён программ служба не нашла — общий текст.
+      svc
+        ..directNet = {
+          'result': 'tcp_blocked',
+          'at_ms': 1700000000004,
+          'blockers': <String>[],
+        }
+        ..publish();
+      await tester.pumpAndSettle();
+      expect(find.text(l.errorDirectTcpBlocked), findsOneWidget);
+      // Фильтр снят, а панель всё равно не отвечает: прежний текст «Сервис недоступен из этой сети».
+      svc
+        ..directNet = {
+          'result': 'feed_unreachable',
+          'at_ms': 1700000000005,
+          'blockers': <String>[],
+        }
+        ..publish();
+      await tester.pumpAndSettle();
+      expect(find.text(l.homeApiUnreachable), findsOneWidget);
+      expect(find.text(l.errorDirectTcpBlocked), findsNothing);
+      final messages = [for (final e in h.services.log.entries) e.message];
+      expect(
+        messages,
+        contains(
+          contains(
+            'api: no address answers and the vpn service sees tcp blocked on this computer (tcp_blocked (other programs: NordVPN))',
+          ),
+        ),
+      );
+      expect(messages, contains('api: the local tcp block is no longer shown'));
+      expect(
+        messages,
+        contains(
+          'block reports: not taken from the vpn service: windows has no block checks in the service (in the plan)',
+        ),
+      );
+      expect(messages.where((m) => m.contains('blockReports')), isEmpty);
+    },
+  );
+
   testWidgets(
     'windows: log retention of the app goes to the service of the owner',
     (tester) async {

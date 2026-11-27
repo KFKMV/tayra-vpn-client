@@ -9,6 +9,7 @@ import '../../l10n/app_localizations.dart';
 import '../account/account_controller.dart';
 import '../app.dart';
 import '../errors/error_text.dart';
+import '../platform/platform.dart';
 import '../settings/local_settings.dart';
 import '../support/redact.dart';
 import '../version.dart';
@@ -34,6 +35,11 @@ class _SupportScreenState extends State<SupportScreen> {
   var _busy = false;
   String? _sent;
   var _trimmed = false;
+
+  /// Сохранённый файл журнала (Windows, «Сохранить как»): строка «Журнал сохранён: <имя>» с кнопкой «Открыть папку» —
+  /// до ухода с экрана или следующего сохранения. Раньше это было сообщение внизу на 8 с: владелец кнопки не увидел
+  /// (полевой отчёт 0.9.3+25, 08.11.2026), и после закрытия сообщения открыть папку было нечем.
+  String? _savedPath;
 
   AppServices get s => widget.services;
   AccountController get a => s.account;
@@ -174,31 +180,32 @@ class _SupportScreenState extends State<SupportScreen> {
     if (mounted) setState(() => _busy = false);
   }
 
-  /// Android — окно «Поделиться»; Windows — файл в «Загрузки» и сообщение с кнопкой «Открыть папку».
+  /// Android — окно «Поделиться»; Windows — окно «Сохранить как», затем строка на экране «Журнал сохранён: <имя>» с
+  /// кнопкой «Открыть папку» ([_savedPath]).
   Future<void> _share() async {
-    final l = AppLocalizations.of(context);
-    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _savedPath = null);
     final name = 'tayra-log-$appVersionCode.txt';
     final path = await runAction(
       context,
       () async => s.platform.shareTextFile(name, (await _log()).text),
     );
-    if (path == null) return;
+    if (path == null || !mounted) return;
+    setState(() => _savedPath = path);
+  }
+
+  /// Папка сохранённого журнала — в Проводнике: адрес `file:` папки через [PlatformBridge.openExternal] (на Windows —
+  /// url_launcher, ShellExecuteW «open» из процесса интерфейса). Не открылась — строка в журнале и текст ошибки.
+  Future<void> _openFolder(String path) async {
     final folder = File(path).parent.uri;
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text(l.supportLogSaved(name)),
-        duration: const Duration(seconds: 8),
-        action: SnackBarAction(
-          label: l.supportLogOpenFolder,
-          onPressed: () => unawaited(
-            s.platform.openExternal(folder).catchError((Object e) {
-              s.log.warn('downloads folder is not opened: $e');
-            }),
-          ),
-        ),
-      ),
-    );
+    await runAction(context, () async {
+      try {
+        await s.platform.openExternal(folder);
+        s.log.info('log folder opened');
+      } on PlatformCommandError catch (e) {
+        s.log.warn('log folder is not opened: ${e.code}');
+        rethrow;
+      }
+    });
   }
 
   @override
@@ -280,6 +287,24 @@ class _SupportScreenState extends State<SupportScreen> {
                   : l.supportShareLog,
             ),
           ),
+          if (_savedPath case final path?) ...[
+            const SizedBox(height: 8),
+            Row(
+              key: const Key('log-saved'),
+              children: [
+                Expanded(
+                  child: Text(
+                    l.supportLogSaved(path.split(RegExp(r'[\\/]')).last),
+                  ),
+                ),
+                TextButton(
+                  key: const Key('log-open-folder'),
+                  onPressed: () => unawaited(_openFolder(path)),
+                  child: Text(l.supportLogOpenFolder),
+                ),
+              ],
+            ),
+          ],
           const Divider(height: 32),
           ..._retention(l),
         ],

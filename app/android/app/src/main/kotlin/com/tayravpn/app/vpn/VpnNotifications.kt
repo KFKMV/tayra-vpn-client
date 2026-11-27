@@ -68,7 +68,10 @@ class VpnNotifications(
      * настройке [blockNotice] — в тихом канале ([StatusContent.quiet]). VPN на паузе при постоянной VPN ([hold]) —
      * «На паузе: трафик идёт напрямую, без VPN» или «…соединения заблокированы» и кнопка «Подключить».
      */
-    fun statusContent(state: VpnState, current: Variant?, block: BlockStatus? = null): StatusContent {
+    fun statusContent(actual: VpnState, current: Variant?, block: BlockStatus? = null): StatusContent {
+        // Регулярная проверка работающего туннеля в уведомлении не видна: «Подключено» (docs/07, «Фоновая проверка не
+        // видна»); «проверяем интернет…» — только повтор после неудачи.
+        val state = actual.shown()
         val idle = state == VpnState.Disconnected || state is VpnState.Failed
         val blocking = block?.active == true && idle
         val paused = hold()?.takeIf { it.reason == HoldReason.PAUSE && idle }

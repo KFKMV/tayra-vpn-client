@@ -55,8 +55,18 @@ class FakeWindowsService {
   String? killSwitchReason;
   int? since;
 
+  /// Итог проверки сети мимо туннеля (`direct_net`, core/winsvc/netcheck.go); null — проверки нет.
+  Map<String, Object?>? directNet;
+
   /// Чем кончается connect при ленте: null — подключено, иначе — отказ с этим кодом.
   String? connectFails;
+
+  /// Чем кончается disconnect: null — отключено; иначе — отказ снятия фильтров (как у службы: состояние failed с этим
+  /// кодом, kill switch держит).
+  String? disconnectFails;
+
+  /// disconnect принят, но состояние не меняется и не публикуется (служба зависла).
+  bool disconnectHangs = false;
 
   /// (пользователь, метод) по порядку — в том числе отказанные.
   final calls = <(String, String)>[];
@@ -159,6 +169,7 @@ class FakeWindowsService {
     'place_pinned': false,
     'protocol_pinned': false,
     'feed_rev': feedRev,
+    'direct_net': directNet,
     'core': '0.2.0',
     'build': 'test',
     'protocol': 1,
@@ -280,6 +291,14 @@ class FakeWindowsService {
         publish();
         return <String, Object?>{};
       case 'disconnect':
+        if (disconnectHangs) return <String, Object?>{};
+        if (disconnectFails case final code?) {
+          state = 'failed';
+          errorCode = code;
+          killSwitch = 'holding';
+          publish();
+          return <String, Object?>{};
+        }
         state = 'disconnected';
         errorCode = null;
         killSwitch = 'off';

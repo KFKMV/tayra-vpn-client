@@ -147,7 +147,7 @@ class TrayView {
   /// Пункт «Подключить»/«Отключить» доступен (те же правила владельца, что у кнопки главного экрана).
   bool toggleEnabled;
 
-  /// «Закрыть интерфейс (VPN продолжит работать)».
+  /// «Закрыть приложение»: интерфейс отключает VPN этого пользователя и закрывается ([WindowsShellHostApi.quit]).
   String quitLabel;
 
   List<Object?> _toList() {
@@ -404,8 +404,8 @@ class WindowsShellHostApi {
     ;
   }
 
-  /// Закрытие окна: true — окно прячется в трей, false — интерфейс закрывается. VPN не отключается ни в том, ни в другом
-  /// случае (его держит служба).
+  /// Закрытие окна: true — окно прячется в трей; false — закрытие окна закрывает приложение: раннер не закрывается
+  /// сам, а сообщает интерфейсу ([WindowsShellEvents.onTrayCommand] `close`), интерфейс отключает VPN и вызывает [quit].
   Future<void> setCloseToTray(bool enabled) async {
     final pigeonVar_channelName = 'dev.flutter.pigeon.tayra_vpn.WindowsShellHostApi.setCloseToTray$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
@@ -414,6 +414,27 @@ class WindowsShellHostApi {
       binaryMessenger: pigeonVar_binaryMessenger,
     );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[enabled]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+
+    _extractReplyValueOrThrow(
+        pigeonVar_replyList,
+        pigeonVar_channelName,
+        isNullValid: true,
+    )
+    ;
+  }
+
+  /// Закрыть приложение: окно закрывается, процесс интерфейса выходит. Интерфейс вызывает его после «Закрыть
+  /// приложение» в трее или закрытия окна без трея, когда VPN этого пользователя отключён (или отключать нечего, или VPN
+  /// настроил другой пользователь Windows). Служба TayraVpn продолжает работать: это служба Windows.
+  Future<void> quit() async {
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tayra_vpn.WindowsShellHostApi.quit$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
     final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
 
     _extractReplyValueOrThrow(
@@ -507,8 +528,10 @@ class WindowsShellHostApi {
 abstract class WindowsShellEvents {
   static const MessageCodec<Object?> pigeonChannelCodec = _PigeonCodec();
 
-  /// Пункт меню трея или нажатие на значок: `toggle` («Подключить»/«Отключить»), `shown` (окно показано из трея или вторым
-  /// запуском). «Открыть» и «Закрыть интерфейс» раннер выполняет сам и сообщает этим же событием (`open`, `quit`).
+  /// Пункт меню трея или нажатие на значок: `toggle` («Подключить»/«Отключить»), `quit` («Закрыть приложение»), `close`
+  /// (окно закрыто крестиком или Alt+F4, а прятать в трей нельзя: настройка выключена или значка нет). На `quit` и
+  /// `close` раннер не закрывается сам: интерфейс отключает VPN и вызывает [WindowsShellHostApi.quit]. «Открыть» раннер
+  /// выполняет сам и сообщает этим же событием (`open`).
   void onTrayCommand(String command);
 
   /// Окно спрятано в трей закрытием (крестик, Alt+F4).

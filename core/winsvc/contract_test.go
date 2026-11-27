@@ -18,10 +18,11 @@ import (
 type schema struct {
 	Protocol int `json:"x-protocol"`
 	MaxFrame int `json:"x-max-frame"`
-	// Пределы запросов клиента (MaxHelloFrame, MaxRequestFrame, MaxRequestFrameFor, RequestBudget).
+	// Пределы запросов клиента (MaxHelloFrame, MaxRequestFrame, MaxRequestFrameFor, MaxStartFeedBytes, RequestBudget).
 	MaxHello   int               `json:"x-max-hello-frame"`
 	MaxRequest int               `json:"x-max-request-frame"`
 	ByMethod   map[string]int    `json:"x-max-request-frame-by-method"`
+	StartFeed  int               `json:"x-max-start-feed-bytes"`
 	Budget     int               `json:"x-request-budget"`
 	Pipes      map[string]string `json:"x-pipes"`
 	Defs       map[string]struct {
@@ -56,6 +57,9 @@ func TestContractMatchesCode(t *testing.T) {
 		t.Errorf("schema hello %d, request %d, budget %d; code %d, %d, %d", s.MaxHello, s.MaxRequest, s.Budget,
 			MaxHelloFrame, MaxRequestFrame, RequestBudget)
 	}
+	if s.StartFeed != MaxStartFeedBytes {
+		t.Errorf("schema start feed limit %d, code %d", s.StartFeed, MaxStartFeedBytes)
+	}
 	for _, m := range Methods {
 		want := MaxRequestFrameFor(m)
 		got, ok := s.ByMethod[m]
@@ -84,7 +88,7 @@ func TestContractMatchesCode(t *testing.T) {
 		"logRetentionParams": LogRetentionParams{}, "logRetentionResult": LogRetentionResult{}, "feedStartParams": FeedStartParams{},
 		"bootConnectParams": BootConnectParams{}, "bootConnectResult": BootConnectResult{},
 		"updateCheckParams": UpdateCheckParams{}, "updateInstallParams": UpdateInstallParams{}, "updateRelease": UpdateRelease{},
-		"updateState": UpdateState{},
+		"updateState": UpdateState{}, "settingsApply": service.SettingsApply{}, "directNet": DirectNet{},
 	} {
 		fields := jsonFields(reflect.TypeOf(v))
 		props := make([]string, 0, len(s.Defs[def].Properties))
@@ -100,6 +104,18 @@ func TestContractMatchesCode(t *testing.T) {
 		if got := enumOf(t, s.Defs["status"].Properties[field]); !slices.Equal(sorted(got), sorted(want)) {
 			t.Errorf("status %s in the schema: %v, code %v", field, got, want)
 		}
+	}
+	if got := enumOf(t, s.Defs["settingsApply"].Properties["result"]); !slices.Equal(sorted(got), sorted(service.ApplyResults)) {
+		t.Errorf("settings apply results in the schema: %v, code %v", got, service.ApplyResults)
+	}
+	if got := enumOf(t, s.Defs["directNet"].Properties["result"]); !slices.Equal(sorted(got), sorted(DirectResults)) {
+		t.Errorf("direct network check results in the schema: %v, code %v", got, DirectResults)
+	}
+	var blockers struct {
+		MaxItems int `json:"maxItems"`
+	}
+	if err := json.Unmarshal(s.Defs["directNet"].Properties["blockers"], &blockers); err != nil || blockers.MaxItems != DirectMaxBlockers {
+		t.Errorf("direct network check blockers in the schema: maxItems %d (%v), code %d", blockers.MaxItems, err, DirectMaxBlockers)
 	}
 	if got := enumOf(t, s.Defs["updateState"].Properties["phase"]); !slices.Equal(sorted(got), sorted(UpdatePhases)) {
 		t.Errorf("update phases in the schema: %v, code %v", got, UpdatePhases)

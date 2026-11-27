@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -23,22 +24,25 @@ import (
 
 func unsafePointer(b *byte) unsafe.Pointer { return unsafe.Pointer(b) }
 
-// Параметры сокетов Windows (ws2ipdef.h): их нет в golang.org/x/sys/windows.
+// Параметры сокетов Windows (ws2ipdef.h, winsock2.h): их нет в golang.org/x/sys/windows.
 const (
-	ipUnicastIF   = 31
-	ipv6UnicastIF = 31
+	ipUnicastIF     = 31
+	ipv6UnicastIF   = 31
+	soProtocolInfoW = 0x2005
 )
 
 // Protector — аналог VpnService.protect: сокет движка привязывается к сети мимо TUN (Monitor.Default) параметром
-// IP_UNICAST_IF (IPv4, номер интерфейса в сетевом порядке байт) и IPV6_UNICAST_IF (IPv6). Маршруты auto_route ведут
-// всё в TUN, а сокет с этой привязкой Windows отправляет через указанный интерфейс по его маршрутам. Сети нет или
-// привязка не принялась ни для одного семейства — false: соединение не открывается (protect_failed), трафик движка в
-// TUN по кругу не уходит. Каждую неудачу — в журнал (первую и каждую сотую).
+// IP_UNICAST_IF (IPv4, номер интерфейса в сетевом порядке байт) и IPV6_UNICAST_IF (IPv6) — по семейству сокета
+// (BindSocket). Маршруты auto_route ведут всё в TUN, а сокет с этой привязкой Windows отправляет через указанный
+// интерфейс по его маршрутам. Сети нет или привязка не принялась — false: соединение не открывается (protect_failed),
+// трафик движка в TUN по кругу не уходит. Каждую неудачу — в журнал (первую и каждую сотую); закрытый IPv6 сокета с двумя
+// семействами (у сети мимо TUN нет IPv6) — тоже (первый раз и каждый сотый).
 type Protector struct {
 	m      *Monitor
 	log    engine.Logger
 	fails  atomic.Int64
 	count  atomic.Int64
+	closed atomic.Int64
 	ifaceF func() (Interface, bool)
 }
 
@@ -62,9 +66,17 @@ func (p *Protector) Protect(fd uintptr) bool {
 		p.fail(errors.New("no network outside the tunnel (no default route)"))
 		return false
 	}
-	if err := BindSocket(windows.Handle(fd), i.Index); err != nil {
+	closed6, err := BindSocket(windows.Handle(fd), i.Index)
+	if err != nil {
 		p.fail(fmt.Errorf("bind to %s (index %d): %w", i.Name, i.Index, err))
 		return false
+	}
+	if closed6 {
+		if n := p.closed.Add(1); n == 1 || n%100 == 0 {
+			p.log.Log(engine.LevelWarn, fmt.Sprintf("protect: %s (index %d) has no ipv6: ipv6 of a dual-stack socket is closed "+
+				"(%d time(s)), its ipv4 goes outside the tunnel; ipv6 connections outside the tunnel fail instead of "+
+				"looping back into the tun", i.Name, i.Index, n))
+		}
 	}
 	p.count.Add(1)
 	return true
@@ -80,20 +92,87 @@ func (p *Protector) fail(err error) {
 	}
 }
 
-// BindSocket — IP_UNICAST_IF и IPV6_UNICAST_IF на интерфейс index. Семейство сокета здесь не известно (Protect получает
-// только дескриптор): ставятся оба, и достаточно одного — IP_UNICAST_IF отказывает на сокете только IPv6
-// (IPV6_V6ONLY), IPV6_UNICAST_IF — на сокете AF_INET и при выключенном IPv6 интерфейса (так же control.BindToInterface
-// sing-box без адреса).
-func BindSocket(s windows.Handle, index int) error {
-	var b [4]byte
-	binary.BigEndian.PutUint32(b[:], uint32(index))
-	err4 := windows.SetsockoptInt(s, windows.IPPROTO_IP, ipUnicastIF, int(*(*uint32)(unsafe.Pointer(&b[0]))))
-	err6 := windows.SetsockoptInt(s, windows.IPPROTO_IPV6, ipv6UnicastIF, index)
-	if err4 != nil && err6 != nil {
-		return fmt.Errorf("IP_UNICAST_IF: %w; IPV6_UNICAST_IF: %w", err4, err6)
+// Привязка по семейству — переменные ради теста (protect_windows_test.go: отказ IPV6_UNICAST_IF без сети без IPv6).
+var (
+	bind4 = func(s windows.Handle, index int) error {
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], uint32(index))
+		return windows.SetsockoptInt(s, windows.IPPROTO_IP, ipUnicastIF, int(*(*uint32)(unsafe.Pointer(&b[0]))))
 	}
-	return nil
+	bind6 = func(s windows.Handle, index int) error {
+		return windows.SetsockoptInt(s, windows.IPPROTO_IPV6, ipv6UnicastIF, index)
+	}
+)
+
+// BindSocket — привязка сокета s к интерфейсу index по его семейству (SO_PROTOCOL_INFOW):
+//   - AF_INET — IP_UNICAST_IF, отказ — ошибка;
+//   - AF_INET6 только IPv6 (IPV6_V6ONLY) — IPV6_UNICAST_IF, отказ — ошибка;
+//   - AF_INET6 с двумя семействами (так Go создаёт сокет TCP и UDP к адресу IPv6 и UDP на «любом» адресе, например у
+//     Xray-core) — IP_UNICAST_IF обязателен (отказ — ошибка) и IPV6_UNICAST_IF. Если у интерфейса нет IPv6
+//     (WSAEADDRNOTAVAIL: IPv6 у адаптера выключен), IPv6 этого сокета закрывается: IPV6_UNICAST_IF — на loopback, где
+//     маршрута к адресам интернета нет, и такое соединение отказывает сразу (closed6 — true, строка журнала у Protect).
+//
+// Почему не «достаточно одного из двух» (так было до 05.11.2026): сокет с двумя семействами принимал IP_UNICAST_IF и
+// считался привязанным, а его IPv6 шёл по маршрутам системы — в TUN, снова в sing-box (final direct) и снова наружу по
+// кругу, пока не кончались порты (полевой журнал 0.9.3: «Only one usage of each socket address», «bind: … lacked
+// sufficient buffer space», 66 тысяч привязанных сокетов за 7 минут; docs/08, «Туннель»).
+func BindSocket(s windows.Handle, index int) (closed6 bool, err error) {
+	var info windows.WSAProtocolInfo
+	n := int32(unsafe.Sizeof(info))
+	if err := windows.Getsockopt(s, windows.SOL_SOCKET, soProtocolInfoW, (*byte)(unsafe.Pointer(&info)), &n); err != nil {
+		return false, fmt.Errorf("socket family (SO_PROTOCOL_INFOW): %w", err)
+	}
+	switch info.AddressFamily {
+	case windows.AF_INET:
+		if err := bind4(s, index); err != nil {
+			return false, fmt.Errorf("IP_UNICAST_IF: %w", err)
+		}
+		return false, nil
+	case windows.AF_INET6:
+	default:
+		return false, fmt.Errorf("socket family %d is not ipv4 or ipv6", info.AddressFamily)
+	}
+	v6only, err := windows.GetsockoptInt(s, windows.IPPROTO_IPV6, windows.IPV6_V6ONLY)
+	if err != nil {
+		return false, fmt.Errorf("IPV6_V6ONLY: %w", err)
+	}
+	err6 := bind6(s, index)
+	if v6only != 0 {
+		if err6 != nil {
+			return false, fmt.Errorf("IPV6_UNICAST_IF: %w", err6)
+		}
+		return false, nil
+	}
+	if err := bind4(s, index); err != nil {
+		return false, fmt.Errorf("IP_UNICAST_IF of a dual-stack socket: %w", err)
+	}
+	if err6 == nil {
+		return false, nil
+	}
+	lo, err := loopbackIndex()
+	if err != nil {
+		return false, fmt.Errorf("IPV6_UNICAST_IF: %w; closing ipv6 of the dual-stack socket: %w", err6, err)
+	}
+	if err := bind6(s, lo); err != nil {
+		return false, fmt.Errorf("IPV6_UNICAST_IF: %w; closing ipv6 of the dual-stack socket on loopback (index %d): %w", err6, lo, err)
+	}
+	return true, nil
 }
+
+// loopbackIndex — номер интерфейса loopback (Loopback Pseudo-Interface 1): к нему привязывается IPv6 сокета с двумя
+// семействами, если у сети мимо TUN нет IPv6 (BindSocket).
+var loopbackIndex = sync.OnceValues(func() (int, error) {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return 0, fmt.Errorf("interfaces: %w", err)
+	}
+	for _, i := range ifs {
+		if i.Flags&net.FlagLoopback != 0 {
+			return i.Index, nil
+		}
+	}
+	return 0, errors.New("no loopback interface")
+})
 
 // ResolveTimeoutPerServer — сколько ждать ответа одного сервера DNS сети, прежде чем спросить следующий: общий срок
 // задаёт вызывающий (tunnel.ResolveTimeout, 5 с), здесь — доля, чтобы недоступный первый сервер не съел весь срок.

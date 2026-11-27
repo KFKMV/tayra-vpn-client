@@ -49,6 +49,7 @@ class PipeVpnBridge
   static const feedRefreshTimeout = Duration(seconds: 30);
 
   final _owner = ValueNotifier(VpnOwner.unknown);
+  final _directNet = ValueNotifier<DirectNetCheck?>(null);
   final _feeds = StreamController<FeedState>.broadcast();
 
   /// Номер ленты службы (`feed_rev`), по которому лента уже передана [feedEvents]; null — ещё не узнан.
@@ -70,6 +71,10 @@ class PipeVpnBridge
 
   @override
   ValueListenable<VpnOwner> get owner => _owner;
+
+  /// Итог проверки сети мимо туннеля службой (`direct_net`); null — итога нет или служба недоступна.
+  @override
+  ValueListenable<DirectNetCheck?> get directNet => _directNet;
 
   @override
   Stream<FeedState> feedEvents() => _feeds.stream;
@@ -185,6 +190,16 @@ class PipeVpnBridge
         );
       }
     }
+    final direct = directNetFromService(data['direct_net']);
+    if (direct != _directNet.value) {
+      if (direct?.result != _directNet.value?.result ||
+          !listEquals(direct?.blockers, _directNet.value?.blockers)) {
+        log.info(
+          'vpn service: direct network check ${direct ?? 'none (no check, or the vpn was on since)'}',
+        );
+      }
+      _directNet.value = direct;
+    }
     final rev = data['feed_rev'];
     if (rev is! int) {
       throw PlatformException(
@@ -249,6 +264,7 @@ class PipeVpnBridge
         log.warn('vpn service events: ${e.code}: ${e.message}');
       }
       _owner.value = VpnOwner.unknown;
+      _directNet.value = null;
       yield VpnController.emptyStatus();
       await Future<void>.delayed(eventsRetry);
     }
@@ -314,19 +330,22 @@ class PipeVpnBridge
 
   /// Стартовая лента упаковки бота с подписью панели (`feed.start`): подпись над этими байтами, адресом ленты устройства
   /// у службы и сроком [expires] служба проверяет ключом своей сборки сама; отказ — код (`start_feed_off`,
-  /// `start_feed_signature_invalid`, `start_feed_expired`, `start_feed_invalid`, `feed_source_missing`).
+  /// `start_feed_signature_invalid`, `start_feed_expired`, `start_feed_invalid`, `feed_source_missing`). Лента больше
+  /// [ipcMaxStartFeedBytes] — `start_feed_invalid` до отправки ([feedStartParams]), как ответила бы служба.
   @override
   Future<FeedState> handStartFeed(
     Uint8List body, {
     required int expires,
     required String signature,
-  }) async => feedStateFromService(
-    await _call('feed.start', {
-      'feed': base64.encode(body),
-      'expires': expires,
-      'sig': signature,
-    }),
-  );
+  }) async {
+    final Map<String, Object?> params;
+    try {
+      params = feedStartParams(body, expires: expires, signature: signature);
+    } on IpcError catch (e) {
+      throw PlatformException(code: e.code, message: e.message);
+    }
+    return feedStateFromService(await _call('feed.start', params));
+  }
 
   /// Идентификатор устройства этого компьютера и его модель (`device.id`): случайный, создан службой один раз (docs/08,
   /// «Устройство на компьютере»).
@@ -493,7 +512,8 @@ class PipeVpnBridge
 /// состояние или поле не того вида — `ipc_frame_invalid`. Kill switch держит без туннеля (`kill_switch: holding`) —
 /// [VpnHold] с причиной `kill_switch` и режимом `blocked`: экран пишет, что интернет закрыт до подключения или
 /// «Отключить» (homeKillSwitchHolding); с включения компьютера (`kill_switch_reason: boot_connect`) — причина
-/// `kill_switch_boot` (homeKillSwitchBootHolding).
+/// `kill_switch_boot` (homeKillSwitchBootHolding). Итог применения настроек устройства (`settings_apply`: `at_ms`,
+/// `result`, `code`) — [VpnSettingsApply], как у службы Android: его ждёт экран «Настройки устройства».
 VpnStatus vpnStatusFromService(Map<String, Object?> s) {
   Never bad(String what) =>
       throw PlatformException(code: 'ipc_frame_invalid', message: what);
@@ -519,6 +539,17 @@ VpnStatus vpnStatusFromService(Map<String, Object?> s) {
     _ => ManualAction.none,
   };
   final since = s['connected_since_ms'];
+  final apply = switch (s['settings_apply']) {
+    null => null,
+    {'at_ms': final int at, 'result': final String result} && final a
+        when a['code'] == null || a['code'] is String =>
+      VpnSettingsApply(
+        atMillis: at,
+        result: result,
+        code: a['code'] as String?,
+      ),
+    _ => bad('settings_apply is not {at_ms, result, code}'),
+  };
   return VpnStatus(
     state: state,
     errorCode: state == VpnStateKind.failed ? code as String? : null,
@@ -555,6 +586,7 @@ VpnStatus vpnStatusFromService(Map<String, Object?> s) {
     ],
     protocolPinned: s['protocol_pinned'] == true,
     placePinned: s['place_pinned'] == true,
+    settingsApply: apply,
     revertible: false,
     handedOver: false,
     hold: s['kill_switch'] == 'holding'
@@ -578,6 +610,31 @@ VpnOwner vpnOwnerFromService(Object? v) => switch (v) {
     message: 'unknown device owner relation $v',
   ),
 };
+
+/// Поле `direct_net` состояния службы → [DirectNetCheck]; поля нет — null (проверки не было или VPN с тех пор
+/// подключался). Не той формы или незнакомый итог — `ipc_frame_invalid` (интерфейс и служба одной сборки).
+DirectNetCheck? directNetFromService(Object? v) {
+  if (v == null) return null;
+  Never invalid(String why) => throw PlatformException(
+    code: 'ipc_frame_invalid',
+    message: 'direct_net: $why',
+  );
+  if (v is! Map<String, Object?>) invalid('not an object');
+  final r = v['result'];
+  final result = DirectNetResult.values.where((x) => x.wire == r).firstOrNull;
+  if (result == null) invalid('unknown result $r');
+  final at = v['at_ms'];
+  if (at is! int) invalid('no at_ms');
+  final blockers = v['blockers'];
+  if (blockers is! List<Object?> || blockers.any((b) => b is! String)) {
+    invalid('blockers is not a list of names');
+  }
+  return DirectNetCheck(
+    result: result,
+    atMillis: at,
+    blockers: List.unmodifiable(blockers.cast<String>()),
+  );
+}
 
 /// Лента службы (`feed.state`, `feed.refresh`; contract/ipc, `feedResult`) → [FeedState]. Резервных адресов подписок
 /// у службы Windows пока нет: `viaReserve` — всегда false (это и есть её ответ, а не подстановка).

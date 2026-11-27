@@ -3,8 +3,8 @@
 // проходит всё, что приходит в журнал службы из движков (sing-box, Xray-core, amneziawg-go): их сообщения пишут адреса
 // и имена сайтов, а журнал приложения их хранить не должен.
 //
-// Метки — явные («[ip]», «[host]», «[url]», «[email]», «[uuid]», «[secret]»): по журналу видно, что значение было и его
-// убрали.
+// Метки — явные («[ip]», «[host]», «[url]», «[email]», «[uuid]», «[secret]», «[user]» — имя личной папки в пути): по
+// журналу видно, что значение было и его убрали.
 package redact
 
 import (
@@ -58,11 +58,12 @@ func randomLooking(s string) bool {
 	return digit || upper && lower
 }
 
-// Line — строка без адресов, имён хостов, UUID и секретов.
+// Line — строка без адресов, имён хостов, UUID, секретов и имён личных папок.
 func Line(s string) string {
 	s = rules[0].re.ReplaceAllString(s, rules[0].mark)
 	s = rules[1].re.ReplaceAllString(s, rules[1].mark)
 	s = rules[3].re.ReplaceAllString(s, rules[3].mark)
+	s = userDirs(s)
 	s = secret.ReplaceAllStringFunc(s, func(m string) string {
 		if randomLooking(m) && !errorClassName.MatchString(m) && !pathLike.MatchString(m) {
 			return "[secret]"
@@ -125,6 +126,85 @@ func wordByte(c byte) bool {
 	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
+// Личные папки в путях (как redactUserDirs панели, VPN-system internal/clientreports; примеры — redact_cases.json):
+// имя пользователя Windows, Linux или macOS — персональные данные, а путь к файлу остаётся в журнале (keepHost). Имя
+// папки сразу после «Users» или «home» в корне пути заменяется на [user]: C:\Users\Eldar\AppData\Local\Tayra\Tayra.exe
+// — C:\Users\[user]\AppData\Local\Tayra\Tayra.exe.
+//   - Корень — «/» или «\» после начала текста, пробела, кавычки, «(», «=», «[», «,», «:» (диск C:, C:/, \\?\C:\) или
+//     «$» (общий ресурс \\server\c$\Users\…); «Users» и «home» — в любом регистре, разделителей подряд — сколько угодно
+//     (C:\\Users\\ в JSON).
+//   - Имя — знаки, кроме разделителей, пробельных, скобок и запрещённых в именах Windows (" < > | : * ? [ ] ; , = +).
+//     Имя с пробелами («Eldar Ivanov») заменяется целиком, только если после него идёт разделитель пути или, у пути в
+//     двойных кавычках, закрывающая кавычка; иначе — до первого пробела (дальше — уже текст сообщения). [user] сам не
+//     совпадает — повторная очистка ничего не меняет.
+//   - Остаются системные папки: Public, Default, Default User, All Users (Windows) и Shared (macOS) — они ничьи.
+//   - C:\ProgramData\…, C:\Program Files\… и /data/user/0/… — не личные папки и остаются как есть.
+var userDirRe = regexp.MustCompile(`(?i)(?:^|[\t\n\v\f\r "'(=\[,:$])[\\/]+(?:users|home)[\\/]+(` + userNameChar + `+)`)
+
+// userNameChar — знак имени личной папки (userDirRe и userByte — один набор).
+const userNameChar = `[^\\/\t\n\v\f\r "<>|:*?\[\]();,=+]`
+
+// systemProfiles — папки в Users и home, которые ничьи (сравнение без учёта регистра).
+var systemProfiles = []string{"public", "default", "default user", "all users", "shared"}
+
+func userByte(c byte) bool {
+	return !strings.ContainsRune("\\/\t\n\v\f\r \"<>|:*?[]();,=+", rune(c))
+}
+
+// userNameEnd — конец имени, первое слово которого кончается в j: следующие слова через пробел входят в имя, только
+// если за ними идёт разделитель пути или (quoted — путь в двойных кавычках) закрывающая кавычка.
+func userNameEnd(s string, j int, quoted bool) int {
+	for k := j; k < len(s) && s[k] == ' '; {
+		w := k + 1
+		for w < len(s) && userByte(s[w]) {
+			w++
+		}
+		if w == k+1 {
+			break
+		}
+		if w < len(s) && (s[w] == '\\' || s[w] == '/' || quoted && s[w] == '"') {
+			return w
+		}
+		k = w
+	}
+	return j
+}
+
+// quotedPath — путь, корень которого в s[i], начат двойной кавычкой: она есть в том же слове до корня ("C:\…,
+// path="/home/…).
+func quotedPath(s string, i int) bool {
+	for k := i; k >= 0 && !strings.ContainsRune(" \t\n\v\f\r", rune(s[k])); k-- {
+		if s[k] == '"' {
+			return true
+		}
+	}
+	return false
+}
+
+// userDirs — имена личных папок меткой [user].
+func userDirs(s string) string {
+	var b strings.Builder
+	prev := 0
+	for _, m := range userDirRe.FindAllStringSubmatchIndex(s, -1) {
+		i := m[2]
+		if i < prev {
+			continue
+		}
+		j := userNameEnd(s, m[3], quotedPath(s, m[0]))
+		if slices.Contains(systemProfiles, strings.ToLower(s[i:j])) {
+			continue
+		}
+		b.WriteString(s[prev:i])
+		b.WriteString("[user]")
+		prev = j
+	}
+	if prev == 0 {
+		return s
+	}
+	b.WriteString(s[prev:])
+	return b.String()
+}
+
 // hosts — имена хостов меткой [host]. Политика одна у панели (VPN-system internal/clientreports, keepHost), ядра,
 // службы Android (Redact.kt) и выгрузки журнала (redact.dart); общие примеры — contract/redact/redact_cases.json (копия
 // примеров панели). Имя — метки через точку (буквы любого алфавита, цифры, «_», дефис) с последней меткой из букв или
@@ -174,8 +254,9 @@ var codeRefs = []*regexp.Regexp{
 	regexp.MustCompile(`(?m)^[ \t]*(` + goFunc + `\((?:(?:0x|\{|\.\.\.)[^()\n]*)?\))[ \t]*$`),
 	// Трассировка Go: где запущена горутина.
 	regexp.MustCompile(`(?m)^[ \t]*created by (` + goFunc + `(?:[ \t]+in goroutine [0-9]+)?)[ \t]*$`),
-	// Путь к файлу: «/», «~/», «./», «../» или «C:\» в начале (не «//» — это адрес без схемы).
-	regexp.MustCompile(`(?:^|[\s"'(=\[,])((?:~|\.{1,2})?/[\w.@+~\\:-][\w.@+~/\\:-]*|[A-Za-z]:\\[\w.@+~/\\:-]*)`),
+	// Путь к файлу: «/», «~/», «./», «../» или «C:\» в начале (не «//» — это адрес без схемы); метка [user] (userDirs) —
+	// часть пути.
+	regexp.MustCompile(`(?:^|[\s"'(=\[,])((?:~|\.{1,2})?/(?:[\w.@+~\\:-]|\[user\])(?:[\w.@+~/\\:-]|\[user\])*|[A-Za-z]:\\(?:[\w.@+~/\\:-]|\[user\])*)`),
 }
 
 var (
@@ -186,10 +267,11 @@ var (
 	sharedLibRe = regexp.MustCompile(`(?i)^lib[\w+-]*\.so$`)
 )
 
-// fileExtensions — последняя часть имени, при которой «a.b» — файл, а не хост (как FileExtensions панели). Только то,
-// что не зона DNS: .so (Сомали) и .zip (gTLD) — настоящие зоны, их здесь нет.
-var fileExtensions = []string{"apk", "conf", "dart", "dat", "db", "go", "gz", "java", "js", "json", "kt", "kts", "log",
-	"toml", "txt", "xml", "yaml", "yml"}
+// fileExtensions — последняя часть имени, при которой «a.b» — файл, а не хост (как FileExtensions панели; без учёта
+// регистра). Только то, что не зона DNS: .so (Сомали), .zip и .app (gTLD) — настоящие зоны, их здесь нет. exe, dll и
+// msi — файлы Windows (Tayra.exe, wintun.dll; решение владельца 03.11.2026).
+var fileExtensions = []string{"apk", "conf", "dart", "dat", "db", "dll", "exe", "go", "gz", "java", "js", "json", "kt",
+	"kts", "log", "msi", "toml", "txt", "xml", "yaml", "yml"}
 
 // keepHost — имя s[i:j] не хост: внутри места кода (codeRefs), поле настроек после индекса (outbounds[0].tls),
 // библиотека, имя исключения или файл.

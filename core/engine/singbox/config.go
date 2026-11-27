@@ -110,8 +110,14 @@ type Spec struct {
 	DNS          DNSServer
 	// IPv6 — пускать IPv6 в туннель: нода выпускает по IPv6 (exit_ipv6) и вход его несёт. false — IPv6 в TUN
 	// отклоняется, DNS — только A-записи (requirements.ipv6 = block_unless_tunneled).
-	IPv6    bool
-	Routing nativev1.Routing
+	IPv6 bool
+	// DirectIPv6 — у сети мимо туннеля есть путь IPv6 (проверка маршрута сокетом protect при запуске и смене сети,
+	// core/tunnel, probeDirectIPv6): соединение IPv6 мимо VPN может дойти. false — пути нет (Wi-Fi без IPv6, IPv6 у
+	// адаптера выключен) или проверки не было: соединения IPv6, которые ушли бы мимо VPN, отклоняются при установке
+	// (IPv6Gate), а не после рукопожатия. Значение по умолчанию false — явное: IPv6 мимо VPN пускается, только когда
+	// проверка его подтвердила.
+	DirectIPv6 bool
+	Routing    nativev1.Routing
 	// TunnelNets — сети туннеля пользователя (peer.tunnel_net): всегда через VPN, даже внутри tun_exclude.
 	TunnelNets []netip.Prefix
 	Entries    []Entry
@@ -237,9 +243,10 @@ func privateReject(s Spec) ([]string, error) {
 // Config — конфиг sing-box (JSON-форма). Порядок правил маршрута:
 //  0. «Без интернета» (Blocked) — reject по package_name, до всего остального (и до DNS: их запросы имён тоже
 //     отклоняются);
-//  1. sniff — имя сайта для правил domain_suffix;
-//  2. DNS (протокол dns и порт 53) — перехват и разрешение через туннель (DoH по решению Д8);
-//  3. IPv6 — отклоняется, если туннель его не несёт (до всех правил «direct»: IPv6 мимо туннеля не уходит);
+//  1. шлюз IPv6 (ipv6Gate) — до sniff, то есть до рукопожатия TCP с приложением: туннель без IPv6 отклоняет любое
+//     соединение IPv6, а при IPv6 в туннеле без IPv6 у сети мимо него (DirectIPv6 false) — те, что ушли бы мимо VPN;
+//  2. sniff — имя сайта для правил domain_suffix;
+//  3. DNS (протокол dns и порт 53) — перехват и разрешение через туннель (DoH по решению Д8);
 //     затем порт 853 («Частный DNS» Android): на адреса сети TUN — reject, остальное — vpn;
 //  4. сети туннеля пользователя → vpn; tun_exclude → direct (сюда пакеты обычно не доходят: служба исключает эти
 //     сети из маршрутов TUN; правило — на случай, если дошли);
@@ -323,20 +330,22 @@ func Config(s Spec) (map[string]any, error) {
 		// reject по умолчанию: TCP — сброс, UDP — ICMP «недоступно»: приложение сразу видит, что сети нет.
 		rules = append(rules, map[string]any{"package_name": s.Blocked, "action": "reject"})
 	}
+	gate, _, err := ipv6Gate(s, final)
+	if err != nil {
+		return nil, err
+	}
+	rules = append(rules, gate...)
 	rules = append(rules,
 		map[string]any{"action": "sniff"},
 		map[string]any{"type": "logical", "mode": "or", "rules": []any{
 			map[string]any{"protocol": "dns"}, map[string]any{"port": 53}}, "action": "hijack-dns"},
 	)
-	if !s.IPv6 {
-		rules = append(rules, map[string]any{"ip_version": 6, "action": "reject"})
-	}
 	// «Частный DNS» Android (DNS-over-TLS системы, порт 853). Автоматический режим пробует DoT на адрес DNS в сети TUN —
 	// там его нет: отказ сразу, и система спрашивает обычный DNS на порт 53 (его перехватывает правило выше), а не ждёт
 	// тайм-аута, набирая 172.19.0.2:853 мимо VPN (строка «direct … :853» в журнале). Строгий режим (имя сервера) — DoT
 	// к этому серверу только через VPN, даже при правилах direct и final direct: имена не уходят в сеть телефона мимо
 	// туннеля. Разрешает их тогда сервер «Частного DNS», а не резолвер VPN — это показывает «Проверка подключения»
-	// (docs/07, «Проверка подключения»). После правила IPv6: туннель без IPv6 IPv6 и здесь не пропускает.
+	// (docs/07, «Проверка подключения»). После шлюза IPv6: туннель без IPv6 IPv6 и здесь не пропускает.
 	rules = append(rules,
 		map[string]any{"ip_cidr": []string{s.Inet4.Masked().String(), s.Inet6.Masked().String()}, "port": 853, "action": "reject"},
 		map[string]any{"port": 853, "outbound": TagVPN})
@@ -482,6 +491,121 @@ func DirectAAAA(s Spec) string {
 		return "none"
 	}
 	return "dropped"
+}
+
+// Режимы шлюза IPv6 (IPv6Gate) — для журнала при запуске и смене сети.
+const (
+	// GateOff — шлюза нет: у сети мимо туннеля есть IPv6 (DirectIPv6), соединения IPv6 идут по правилам как обычно.
+	GateOff = "off"
+	// GateAll — туннель без IPv6 (нода не выпускает IPv6): любое соединение IPv6 отклоняется при установке.
+	GateAll = "all"
+	// GateDirectNetworks — у сети мимо туннеля IPv6 нет: при установке отклоняются соединения IPv6 к сетям мимо VPN
+	// (tun_exclude, правила ip_cidr → direct, приложения «напрямую через Tayra»); остальные идут через VPN.
+	GateDirectNetworks = "direct_networks"
+	// GateExceptVPNNetworks — у сети мимо туннеля IPv6 нет, а мимо VPN идут сайты по имени (правило domain_suffix →
+	// direct) или всё остальное (final direct): имени сайта до соединения не узнать, поэтому при установке отклоняется
+	// любое соединение IPv6, кроме сетей через VPN (правила ip_cidr → vpn, сети туннеля пользователя, порт 853).
+	GateExceptVPNNetworks = "except_vpn_networks"
+)
+
+// IPv6Gate — режим шлюза IPv6 этого Spec (GateOff, GateAll, GateDirectNetworks, GateExceptVPNNetworks); неверная лента —
+// пустая строка (Config тогда отказывает с кодом).
+func IPv6Gate(s Spec) string {
+	_, mode, err := ipv6Gate(s, s.Routing.Final)
+	if err != nil {
+		return ""
+	}
+	return mode
+}
+
+// ipv6Gate — правила маршрута для IPv6 до sniff (и до DNS-правил). Зачем до sniff: стек gVisor TUN отвечает на SYN
+// приложения только после решения маршрута, а sniff читает первые данные — значит, рукопожатие TCP с приложением к этому
+// времени уже завершено. Правило, сработавшее до sniff, решает по SYN (PreMatch sing-box): reject — TCP RST вместо
+// SYN-ACK (UDP — ICMP «недоступно»), и приложение сразу переходит на IPv4 (Happy Eyeballs). Набор мимо VPN, который
+// отказал уже после рукопожатия («network is unreachable», у Windows — WSAENETUNREACH на закрытом IPv6 сокета protect),
+// для приложения — сброс открытого соединения, и на IPv4 оно не переходит (полевой журнал Windows 0.9.3+25, 08.11.2026:
+// Chrome «Соединение было неожиданно прервано», при final direct — «нет интернета»). AAAA для имён мимо VPN DNS туннеля
+// и так не отдаёт (aaaaRule), но приложение может разрешить имя само (DoH браузера, «Частный DNS» Android).
+//
+// Правила:
+//   - туннель без IPv6 (!IPv6) — DNS на порт 53 по IPv6 — перехват (как и раньше: его отвечает sing-box), остальное
+//     IPv6 — reject (GateAll);
+//   - IPv6 в туннеле и у сети мимо туннеля (DirectIPv6) — правил нет (GateOff);
+//   - IPv6 в туннеле, у сети мимо туннеля его нет — для адреса IPv6 повторяется порядок основных правил, решаемых по
+//     адресу, порту и владельцу соединения: перехват DNS, порт 853 (на адрес TUN — reject, остальное — vpn), сети
+//     туннеля пользователя — vpn, tun_exclude — reject, приложения «напрямую через Tayra» — reject, правила ip_cidr ленты
+//     по порядку: vpn — vpn, direct — reject. Правило domain_suffix по SYN не решить (имени нет): после правила
+//     domain_suffix → direct каждое следующее правило сетей и final — reject, ведь соединение могло быть к этому
+//     сайту; final direct — тоже reject (GateExceptVPNNetworks). Иначе — то, что дошло до конца шлюза, идёт по основным
+//     правилам, и мимо VPN оно там уже не уйдёт (GateDirectNetworks).
+//
+// Итог: при IPv6 в туннеле без IPv6 у сети мимо него соединение IPv6 мимо VPN не набирается вовсе — оно отклоняется
+// при установке или идёт через VPN. docs/07-configuration.md, «IPv6 и сайты мимо VPN».
+func ipv6Gate(s Spec, final string) ([]any, string, error) {
+	dns := map[string]any{"ip_version": 6, "port": 53, "action": "hijack-dns"}
+	if !s.IPv6 {
+		return []any{dns, map[string]any{"ip_version": 6, "action": "reject"}}, GateAll, nil
+	}
+	if s.DirectIPv6 {
+		return nil, GateOff, nil
+	}
+	rules := []any{dns,
+		map[string]any{"ip_version": 6, "ip_cidr": []string{s.Inet6.Masked().String()}, "port": 853, "action": "reject"},
+		map[string]any{"ip_version": 6, "port": 853, "outbound": TagVPN}}
+	nets := func(cidrs []string, what string) ([]string, error) {
+		var out []string
+		for _, c := range cidrs {
+			p, err := netip.ParsePrefix(c)
+			if err != nil {
+				return nil, coreerr.Wrap(coreerr.TunnelOptionsInvalid, err, "%s %q", what, c)
+			}
+			if p.Addr().Is6() && !p.Addr().Is4In6() {
+				out = append(out, p.Masked().String())
+			}
+		}
+		return out, nil
+	}
+	n, err := nets(prefixStrings(s.TunnelNets), "tunnel net")
+	if err != nil {
+		return nil, "", err
+	}
+	if len(n) > 0 {
+		rules = append(rules, map[string]any{"ip_cidr": n, "outbound": TagVPN})
+	}
+	n, err = nets(s.Routing.TunExclude, "routing tun_exclude")
+	if err != nil {
+		return nil, "", err
+	}
+	if len(n) > 0 {
+		rules = append(rules, map[string]any{"ip_cidr": n, "action": "reject"})
+	}
+	if s.Direct.Active() {
+		r := s.Direct.match(map[string]any{"ip_version": 6})
+		r["action"] = "reject"
+		rules = append(rules, r)
+	}
+	byName := false
+	for i, r := range s.Routing.Rules {
+		n, err := nets(r.IPCIDR, fmt.Sprintf("routing rule %d network", i))
+		if err != nil {
+			return nil, "", err
+		}
+		if len(n) > 0 {
+			if r.Outbound == "direct" || byName {
+				rules = append(rules, map[string]any{"ip_cidr": n, "action": "reject"})
+			} else {
+				rules = append(rules, map[string]any{"ip_cidr": n, "outbound": TagVPN})
+			}
+		}
+		if len(r.DomainSuffix) > 0 && r.Outbound == "direct" {
+			byName = true
+		}
+	}
+	if final == TagDirect || byName {
+		rules = append(rules, map[string]any{"ip_version": 6, "action": "reject"})
+		return rules, GateExceptVPNNetworks, nil
+	}
+	return rules, GateDirectNetworks, nil
 }
 
 func prefixStrings(p []netip.Prefix) []string {

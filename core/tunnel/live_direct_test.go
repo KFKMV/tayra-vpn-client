@@ -32,6 +32,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -117,8 +118,9 @@ func aaaa(ctx context.Context, host string) (bool, error) {
 	return len(addrs) > 0, err
 }
 
-// browserDial — соединение по первому адресу, с которым TCP установился (до TUN он устанавливается всегда: решение
-// sing-box принимает уже после рукопожатия, по первым данным).
+// browserDial — как Happy Eyeballs браузера: адреса по очереди (IPv6 первым), следующий — только если TCP к прежнему
+// не установился. Установился — дальше браузер с ним и остаётся, даже если затем сброс: так ошибка отчёта и выглядела
+// (sing-box решал маршрут после рукопожатия). Шлюз IPv6 отказывает по SYN — браузер сразу переходит на IPv4.
 func browserDial(ctx context.Context, _, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -129,7 +131,15 @@ func browserDial(ctx context.Context, _, addr string) (net.Conn, error) {
 		return nil, err
 	}
 	var d net.Dialer
-	return d.DialContext(ctx, "tcp", net.JoinHostPort(addrs[0].String(), port))
+	var errs []error
+	for _, a := range addrs {
+		c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(a.String(), port))
+		if err == nil {
+			return c, nil
+		}
+		errs = append(errs, err)
+	}
+	return nil, errors.Join(errs...)
 }
 
 func fetch(c *http.Client, url string) (string, error) {
@@ -265,15 +275,24 @@ func liveDirectSites(t *testing.T) {
 			// Адрес без имени — обычным клиентом: соединение идёт в TUN маршрутом ядра, как у приложения телефона.
 			got, err = fetch(&http.Client{Timeout: 15 * time.Second}, fmt.Sprintf("http://%s:%d/where", directIP, directPort))
 			check("HTTP "+directIP+" (network rule vpn)", got, err, "vpn")
-			// IPv6 мимо VPN не доходит (у сети под туннелем его нет): так и выглядела ошибка на телефоне. Приложение
-			// получает сброс уже открытого соединения — поэтому AAAA для имён мимо VPN DNS не отдаёт.
-			if c.ipv6 && kernel6 {
-				got, err = fetch(web, web6)
-				if err == nil {
-					fails = append(fails, fmt.Sprintf("IPv6 literal direct: %q passed, the lab has no IPv6 under the tunnel", got))
-				} else {
-					report = append(report, fmt.Sprintf("%s: IPv6 literal direct fails as on the phone: %v", name, err))
-				}
+		}
+		// IPv6 мимо VPN не доходит (у сети под туннелем его нет). Раньше приложение получало сброс уже открытого
+		// соединения (ошибка телефона 0.1.4 и Windows 0.9.3+25); шлюз IPv6 отказывает по SYN: TCP не устанавливается вовсе
+		// (ECONNREFUSED сразу), и браузер переходит на IPv4 (browserDial, проверки выше).
+		if c.ipv6 && kernel6 {
+			var d net.Dialer
+			start := time.Now()
+			conn, err := d.Dial("tcp", net.JoinHostPort(directHostIP6, strconv.Itoa(directPort)))
+			took := time.Since(start)
+			switch {
+			case err == nil:
+				got, ferr := fetch(web, web6)
+				conn.Close() //nolint:errcheck // соединение проверки
+				fails = append(fails, fmt.Sprintf("IPv6 literal direct: tcp established (then %q %v): not refused at setup", got, ferr))
+			case !errors.Is(err, syscall.ECONNREFUSED) || took > time.Second:
+				fails = append(fails, fmt.Sprintf("IPv6 literal direct: %v in %v, want connection refused at once", err, took))
+			default:
+				report = append(report, fmt.Sprintf("%s: IPv6 literal direct refused at setup in %v", name, took))
 			}
 		}
 		if err := tn.Close(); err != nil {

@@ -111,9 +111,10 @@ func (c Config) LogLines() []string {
 			"default %d (memory only, up to %d bytes of this run)", c.LogMaxBytes, c.LogKeep, LogRetentionChoices,
 			DefaultLogRetentionDays, LogMemoryBytes),
 		fmt.Sprintf("ipc pipes %s and %s, hello within %s; frame limits: service %d bytes, hello %d (body read after the "+
-			"client check), requests %d (feed.start %d), %d bytes for request bodies of all connections, body within %s",
-			CmdPipe, EventsPipe, c.HelloTimeout, MaxFrame, MaxHelloFrame, MaxRequestFrame, MaxStartFeedFrame, RequestBudget,
-			FrameBodyTimeout),
+			"client check), requests %d (feed.start %d, its feed %d after base64), %d bytes for request bodies of all "+
+			"connections, body within %s",
+			CmdPipe, EventsPipe, c.HelloTimeout, MaxFrame, MaxHelloFrame, MaxRequestFrame, MaxStartFeedFrame, MaxStartFeedBytes,
+			RequestBudget, FrameBodyTimeout),
 		fmt.Sprintf("ipc client accepted: %s, interactive session, the session user, identification level; "+
 			"admin tool: tayra-service.exe of this folder, elevated", c.ClientImage),
 		// Владелец устройства (owner.go): решение «одно устройство на компьютер, один владелец-пользователь».

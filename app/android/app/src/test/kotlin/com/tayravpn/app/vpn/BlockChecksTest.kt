@@ -61,6 +61,73 @@ class BlockChecksTest {
         assertTrue(p.describe().contains("block_check_interval_s=1800"))
         assertThrows(IllegalArgumentException::class.java) { p.copy(stallMillis = p.transferTimeoutMillis) }
         assertThrows(IllegalArgumentException::class.java) { p.copy(maxPerEvent = 0) }
+        assertTrue(p.describe().contains("block_ip_port_repeat_min_s=600 block_ip_port_repeat_max_s=7200"))
+        assertThrows(IllegalArgumentException::class.java) { p.copy(ipPortRepeatMinMillis = p.ipPortRepeatMaxMillis) }
+    }
+
+    /**
+     * Полевые отчёты 11–12.11.2026: «протокол узнан и оборван» — новый вывод ядра; «Авто» откладывает все входы профиля
+     * на этой сети на срок вывода.
+     */
+    @Test
+    fun protocolResetIsKnownAndDefersTheProfile() {
+        val r = BlockCheckResult.parse(coreJson("de-1/trojan", BlockVerdict.PROTOCOL_RESET, listOf("de-1/trojan", "fi-1/trojan"),
+            listOf("ok", "ok", "ok", "tls_error", "skipped", "reset")))
+        assertEquals("block_protocol_reset", BlockVerdict.code(r.verdict))
+        val vs = BlockVerdicts(p)
+        vs.add(r, now = 0)
+        assertEquals(setOf("de-1/trojan", "fi-1/trojan"), vs.avoid(now = 1))
+        assertTrue(vs.avoid(now = p.verdictTtlMillis).isEmpty())
+    }
+
+    private fun result(key: String, verdict: String, affected: List<String> = listOf(key)) =
+        BlockCheckResult.parse(coreJson(key, verdict, affected))
+
+    /**
+     * Полевой отчёт 11.11.2026: после удачного переключения — три «Не удалось понять…» о других входах подбора за
+     * секунду. Один итог на отказ; «не определено» при подключении не показывается, во время подбора — откладывается.
+     */
+    @Test
+    fun oneMessagePerFailureAndNoUndeterminedWhileConnected() {
+        val n = BlockNotices(p)
+        assertEquals(BlockShow.Show, n.decide(result("de-1/shadowtls", BlockVerdict.PROTOCOL_RESET), 1, BlockShowState.CONNECTED, "wifi", 0))
+        assertTrue(n.decide(result("de-1/anytls", BlockVerdict.PROTOCOL_RESET), 1, BlockShowState.CONNECTED, "wifi", 1) is BlockShow.Hide)
+        assertTrue(n.decide(result("de-1/trojan", BlockVerdict.ONE_NAME), 1, BlockShowState.CONNECTED, "wifi", 2) is BlockShow.Hide)
+        // Следующий отказ — снова один итог.
+        assertEquals(BlockShow.Show, n.decide(result("de-1/trojan", BlockVerdict.ONE_NAME), 2, BlockShowState.CONNECTED, "wifi", 3))
+        // «Не определено»: подключено — нечего делать; VPN выключен — тоже; подбор идёт — отложить; отказ — показать.
+        assertTrue(n.decide(result("a/1", BlockVerdict.UNDETERMINED), 3, BlockShowState.CONNECTED, "wifi", 4) is BlockShow.Hide)
+        assertTrue(n.decide(result("a/1", BlockVerdict.UNDETERMINED), 3, BlockShowState.OFF, "wifi", 4) is BlockShow.Hide)
+        assertTrue(n.decide(result("a/1", BlockVerdict.UNDETERMINED), 3, BlockShowState.BUSY, "wifi", 4) is BlockShow.Hold)
+        assertEquals(BlockShow.Show, n.decide(result("a/1", BlockVerdict.UNDETERMINED), 3, BlockShowState.FAILED, "wifi", 5))
+        // Отложенное показывается при отказе VPN, только если по отказу ещё ничего не показано.
+        assertFalse(n.claim(3))
+        assertTrue(n.claim(4))
+        assertEquals(BlockShowState.CONNECTED, BlockShowState.of(VpnState.Checking(1, quiet = true)))
+        assertEquals(BlockShowState.BUSY, BlockShowState.of(VpnState.Selecting))
+        assertEquals(BlockShowState.FAILED, BlockShowState.of(VpnState.Failed("probe_all_failed", Action.RETRY)))
+        assertEquals(BlockShowState.OFF, BlockShowState.of(VpnState.Disconnected))
+    }
+
+    /**
+     * Полевой отчёт 12.11.2026: «Похоже, провайдер блокирует адрес сервера» после одного десятиминутного сбоя мобильной
+     * сети. «IP или порт» видно, только если вывод повторился через 10 мин – 2 ч на сети того же типа.
+     */
+    @Test
+    fun ipPortIsShownOnlyWhenItRepeats() {
+        val n = BlockNotices(p)
+        val min = p.ipPortRepeatMinMillis
+        val first = n.decide(result("de-1/xhttp", BlockVerdict.IP_PORT, listOf("de-1/xhttp", "de-1/trojan")), 1, BlockShowState.BUSY, "mobile", 0)
+        assertTrue(first is BlockShow.Hide)
+        // Тот же вход раньше срока — ещё нет; на другой сети — тоже первый.
+        assertTrue(n.decide(result("de-1/xhttp", BlockVerdict.IP_PORT), 2, BlockShowState.FAILED, "mobile", min - 1) is BlockShow.Hide)
+        assertTrue(n.decide(result("de-1/xhttp", BlockVerdict.IP_PORT), 2, BlockShowState.FAILED, "wifi", min) is BlockShow.Hide)
+        // Повтор (вход, которого касался первый вывод) после срока — показан.
+        assertEquals(BlockShow.Show, n.decide(result("de-1/trojan", BlockVerdict.IP_PORT), 3, BlockShowState.FAILED, "mobile", min))
+        // Первый вывод старше окна забыт: новый снова первый.
+        val later = p.ipPortRepeatMaxMillis + 1
+        assertTrue(n.decide(result("nl-1/xhttp", BlockVerdict.IP_PORT), 4, BlockShowState.FAILED, "mobile", 0).let { it is BlockShow.Hide })
+        assertTrue(n.decide(result("nl-1/xhttp", BlockVerdict.IP_PORT), 5, BlockShowState.FAILED, "mobile", later) is BlockShow.Hide)
     }
 
     @Test
